@@ -13,6 +13,7 @@ package latency
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,6 +96,35 @@ func TestURLTest_DebugTimingOffLeavesDialMsZero(t *testing.T) {
 	}
 	if res.DialMs != 0 || res.FirstReqMs != 0 || res.SecondReqMs != 0 {
 		t.Errorf("expected all debug fields zero when DebugTiming=false, got %+v", res)
+	}
+}
+
+// TestURLTest_DialErrorGetsFriendlyCode verifies that when Dial fails, the
+// classifier populates Result.Code and Result.RawError. The fakeProxy
+// returns a non-matching error string, so we expect Code="unknown" and
+// RawError to contain the original error wording.
+func TestURLTest_DialErrorGetsFriendlyCode(t *testing.T) {
+	p := &fakeProxy{name: "fake-ss", proxyType: C.Shadowsocks}
+	res, err := URLTest(context.Background(), p, "https://www.gstatic.com/generate_204", Options{})
+	if err == nil {
+		t.Fatal("expected dial error from fake proxy")
+	}
+	if res.Code != "unknown" {
+		t.Errorf("Code = %q, want unknown (fake error doesn't match any pattern)", res.Code)
+	}
+	if res.RawError == "" {
+		t.Error("RawError should be populated even for unknown classification")
+	}
+	if res.Error == nil {
+		t.Fatal("Error should be non-nil for display")
+	}
+	if res.Error.Error() == "" {
+		t.Error("Error.Error() should be non-empty (display string)")
+	}
+	// For unknown, the display must include the raw error so the user
+	// isn't left in the dark.
+	if !strings.Contains(res.Error.Error(), "原始:") {
+		t.Errorf("unknown Display() should contain '原始:', got %q", res.Error.Error())
 	}
 }
 

@@ -22,14 +22,24 @@ import (
 //
 // JSON tags are lowercase by API convention; debug fields are emitted only
 // when DebugTiming is true (else they are zero and may be omitted by clients).
+//
+// Error is the user-facing display string already translated by
+// classifyDialError (Chinese message + optional hint). ErrorCode is the
+// stable machine-readable classifier code (e.g. "handshake_rejected",
+// "unreachable"). RawError is the original error.Error() string before
+// translation — populated for all failed probes, omitempty in JSON so
+// alive rows don't carry dead-weight fields. Scripts should switch on
+// ErrorCode; humans should read Error.
 type RunResult struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Delay    uint16 `json:"delay"`
-	Alive    bool   `json:"alive"`
-	Error    string `json:"error,omitempty"`
-	TestURL  string `json:"testUrl,omitempty"`
-	Duration int64  `json:"durationMs,omitempty"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Delay     uint16 `json:"delay"`
+	Alive     bool   `json:"alive"`
+	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
+	RawError  string `json:"rawError,omitempty"`
+	TestURL   string `json:"testUrl,omitempty"`
+	Duration  int64  `json:"durationMs,omitempty"`
 
 	// Debug fields: only populated when cfg.DebugTiming is true. Zero otherwise.
 	DialMs      uint16 `json:"dialMs,omitempty"`
@@ -91,12 +101,14 @@ func RunAll(ctx context.Context, proxies []C.Proxy, cfg Config) []RunResult {
 			t1 := time.Since(t0)
 
 			rr := RunResult{
-				Name:     p.Name(),
-				Type:     p.Type().String(),
-				Delay:    res.DelayMs,
-				Alive:    res.Error == nil,
-				TestURL:  cfg.TestURL,
-				Duration: t1.Milliseconds(),
+				Name:      p.Name(),
+				Type:      p.Type().String(),
+				Delay:     res.DelayMs,
+				Alive:     res.Error == nil,
+				ErrorCode: res.Code,
+				RawError:  res.RawError,
+				TestURL:   cfg.TestURL,
+				Duration:  t1.Milliseconds(),
 			}
 			if res.Error != nil {
 				rr.Error = res.Error.Error()

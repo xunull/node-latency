@@ -12,6 +12,7 @@ package latency
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -70,12 +71,23 @@ type Options struct {
 
 // Result is the outcome of a single URLTest call. When DebugTiming is off,
 // only DelayMs and Error are populated.
+//
+// Error is a non-nil but pre-formatted error whose .Error() string is the
+// user-facing display (already translated by classifyDialError). The
+// original error from mihomo is still returned as the function's second
+// return value, so callers can do errors.Is/As on it if they need the
+// raw chain. Code is the stable machine-readable identifier from the
+// classifier; RawError is the original error.Error() string (always
+// populated, useful for "unknown" cases where the classifier couldn't
+// recognize the wording).
 type Result struct {
 	DelayMs     uint16
 	DialMs      uint16 // 0 unless DebugTiming
 	FirstReqMs  uint16 // 0 unless DebugTiming
 	SecondReqMs uint16 // 0 unless DebugTiming and UnifiedDelay issued a 2nd HEAD
 	Error       error
+	Code        string // stable classifier code; "" when Alive
+	RawError    string // original error.Error() before translation
 }
 
 // URLTest measures the delay of a single proxy by dialing through it to testURL
@@ -109,7 +121,12 @@ func URLTest(ctx context.Context, proxy C.Proxy, testURL string, opts Options) (
 	instance, err := proxy.DialContext(ctx, &addr)
 	dialEnd := time.Now()
 	if err != nil {
-		r := Result{Error: fmt.Errorf("dial: %w", err)}
+		de := classifyDialError(err)
+		r := Result{
+			Error:    errors.New(de.Display()),
+			Code:     de.Code,
+			RawError: de.Raw,
+		}
 		if opts.DebugTiming {
 			r.DialMs = ms(dialEnd.Sub(preDial))
 		}
@@ -156,7 +173,13 @@ func URLTest(ctx context.Context, proxy C.Proxy, testURL string, opts Options) (
 	resp, err := client.Do(req)
 	firstReqEnd := time.Now()
 	if err != nil {
-		return Result{Error: fmt.Errorf("first HEAD: %w", err), DialMs: ms(dialEnd.Sub(preDial))}, err
+		de := classifyDialError(fmt.Errorf("first HEAD: %w", err))
+		return Result{
+			Error:    errors.New(de.Display()),
+			Code:     de.Code,
+			RawError: de.Raw,
+			DialMs:   ms(dialEnd.Sub(preDial)),
+		}, err
 	}
 	_ = resp.Body.Close()
 
@@ -169,8 +192,11 @@ func URLTest(ctx context.Context, proxy C.Proxy, testURL string, opts Options) (
 	if !opts.UnifiedDelay {
 		if firstStatus < 200 || firstStatus >= 300 {
 			err := fmt.Errorf("unexpected status: %d", firstStatus)
+			de := classifyDialError(err)
 			return Result{
-				Error:      err,
+				Error:      errors.New(de.Display()),
+				Code:       de.Code,
+				RawError:   de.Raw,
 				DialMs:     ms(dialEnd.Sub(preDial)),
 				FirstReqMs: ms(firstReqEnd.Sub(firstReqStart)),
 			}, err
@@ -201,9 +227,13 @@ func URLTest(ctx context.Context, proxy C.Proxy, testURL string, opts Options) (
 	// If second HEAD succeeded, use its delay AND its status for the
 	// satisfied check (which we encode as Error == nil).
 	if secondErr != nil {
+		secondErrWrap := fmt.Errorf("second HEAD: %w (fallback to first: %dms)", secondErr, ms(coldDelay))
+		de := classifyDialError(secondErrWrap)
 		combined := Result{
-			DelayMs: ms(coldDelay),
-			Error:   fmt.Errorf("second HEAD: %w (fallback to first: %dms)", secondErr, ms(coldDelay)),
+			DelayMs:  ms(coldDelay),
+			Error:    errors.New(de.Display()),
+			Code:     de.Code,
+			RawError: de.Raw,
 		}
 		if opts.DebugTiming {
 			combined.DialMs = dialMs
@@ -219,9 +249,12 @@ func URLTest(ctx context.Context, proxy C.Proxy, testURL string, opts Options) (
 	secondStatus := secondResp.StatusCode
 	if secondStatus < 200 || secondStatus >= 300 {
 		err := fmt.Errorf("unexpected status: %d", secondStatus)
+		de := classifyDialError(err)
 		combined := Result{
-			DelayMs: secondReqMs,
-			Error:   err,
+			DelayMs:  secondReqMs,
+			Error:    errors.New(de.Display()),
+			Code:     de.Code,
+			RawError: de.Raw,
 		}
 		if opts.DebugTiming {
 			combined.DialMs = dialMs
