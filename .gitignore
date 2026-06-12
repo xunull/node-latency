@@ -33,3 +33,4 @@ go.work.sum
 
 .opencode/
 node-latency
+local-docs/
