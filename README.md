@@ -1,0 +1,167 @@
+# node-latency
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+A minimal CLI + HTTP API to measure latency of proxy nodes from a 机场 (proxy
+service provider) subscription URL or a mihomo-style config file.
+
+Reuses mihomo's protocol implementations and URLTest pipeline. Does **not**
+start mihomo's tunnel / inbound / DNS / TUN subsystems — pure one-shot
+latency probe.
+
+## What it does
+
+1. Loads proxies from one of:
+   - HTTP(S) subscription URL (`-url`, returns base64 URI list or mihomo config)
+   - Local YAML file (`-file`, mihomo `proxies:` format)
+   - Local JSON file (`-file`, mihomo JSON config)
+2. Builds proxy objects via mihomo's `adapter.ParseProxy` (SS / VMess / VLESS /
+   Trojan / Hysteria / SOCKS5 / HTTP / Snell / WireGuard / TUIC / ...).
+3. For each proxy, dials through it to a test URL (default
+   `https://www.gstatic.com/generate_204`) and measures the HEAD round-trip
+   time. Default concurrency 50, per-proxy timeout 5s.
+4. Outputs a table sorted by delay ascending (alive first, dead last), or
+   JSON if `-output json`.
+
+By default, node-latency uses **two-HEAD warm latency** (the same number
+ClashX / Clash Verge / metacubexd display). This matches what users
+actually experience when their proxy is already connected, not the 5-10x
+inflated cold-connection number. To get the cold latency instead, pass
+`--unified-delay=false` or `{"unifiedDelay": false}` to the API.
+
+## Install / build
+
+```bash
+cd node-latency
+go build -o node-latency .
+```
+
+The binary is ~40 MB because it transitively links the full mihomo
+protocol implementation graph (sing-*, quic-go, mieru, ...). Build time
+is 1-2 minutes due to dependency downloads.
+
+## Usage
+
+```bash
+# Probe a subscription URL
+./node-latency -url https://airport.example.com/sub
+
+# Probe a local mihomo config
+./node-latency -file ./proxies.yaml
+
+# Filter by name regex
+./node-latency -url ... -filter '香港|HK|🇭🇰'
+
+# Filter by proxy type
+./node-latency -url ... -type ss,vmess,trojan
+
+# JSON output
+./node-latency -url ... -output json
+
+# Probe a non-default URL
+./node-latency -url ... -test-url https://www.cloudflare.com/cdn-cgi/trace
+
+# Tune concurrency / timeout
+./node-latency -url ... -concurrency 100 -timeout 3s
+```
+
+## CLI flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-url` | (empty) | Subscription URL |
+| `-file` | (empty) | Local config file (YAML/JSON) |
+| `-test-url` | `https://www.gstatic.com/generate_204` | URL to HEAD through each proxy |
+| `-concurrency` | 50 | Max parallel probes |
+| `-timeout` | 5s | Per-proxy dial+HEAD timeout |
+| `-filter` | (empty) | Name regex (Go RE2) — keep only matching |
+| `-exclude-filter` | (empty) | Name regex — skip matching |
+| `-type` | (empty) | Comma-separated type allowlist (e.g. `ss,vmess,trojan`); short names work (`ss`, `hy2`, `wg`, ...) |
+| `-unified-delay` | `true` | Send 2 HEADs and report warm latency (matches ClashX/Verge). Pass `--unified-delay=false` to get the cold-connection measurement. |
+| `-debug-timing` | `false` | Include dial / first-HEAD / second-HEAD ms in the output. |
+| `-output` | `table` | `table` or `json` |
+| `-max-wait` | 3m | Overall wall clock cap |
+| `-api` | (empty) | If set, also start HTTP API on this address (e.g. `:8888`) |
+
+## HTTP API
+
+When `-api :PORT` is passed, the binary stays alive and serves:
+
+```
+GET  /health     → {"status":"ok"}
+POST /test       → body + JSON response
+```
+
+### POST /test request
+
+```json
+{
+  "subscription": "https://...",   // OR
+  "file": "./proxies.yaml",
+  "testUrl": "https://...",        // optional, defaults to generate_204
+  "concurrency": 50,               // optional
+  "timeoutMs": 5000,               // optional
+  "filter": "香港|HK",              // optional
+  "excludeFilter": "test",          // optional
+  "type": "ss,vmess,trojan",        // optional
+  "unifiedDelay": true,            // optional; omit = use default (true), false = cold latency
+  "debugTiming": false,            // optional
+  "maxWaitSeconds": 180            // optional, hard cap on handler
+}
+```
+
+### POST /test response
+
+```json
+{
+  "format": "subscription",
+  "count": 87,
+  "alive": 84,
+  "durationMs": 6421,
+  "results": [
+    { "name": "HK-01", "type": "Vmess",    "delay": 42,  "alive": true,  "testUrl": "...", "durationMs": 65 },
+    { "name": "US-02", "type": "Trojan",   "delay": 158, "alive": true,  "testUrl": "...", "durationMs": 201 },
+    { "name": "JP-03", "type": "Shadowsocks", "delay": 0, "alive": false, "error": "...", "testUrl": "...", "durationMs": 5001 }
+  ]
+}
+```
+
+## Architecture
+
+```
+main.go                         (CLI entry + signal handling)
+internal/
+  convert/   (vendored)         copies mihomo common/convert/{base64,converter,util,v}.go
+                                with mihomo/log dep replaced by stdlib log
+  source/source.go              HTTP/file loaders, format auto-detect, BuildProxies
+  latency/urltest.go            mihomo adapter/adapter.go URLTest logic, stripped of
+                                (*Proxy) wrapper state and UnifiedDelay second-HEAD
+  latency/runner.go             errgroup.SetLimit(N) concurrent probe, sorted results
+  latency/filter.go             name regex + type allowlist (with short-name aliases)
+  api/server.go                 net/http server, /test + /health
+
+mihomo remote import:
+  github.com/metacubex/mihomo/adapter          (ParseProxy)
+  github.com/metacubex/mihomo/adapter/outbound (all protocol implementations)
+  github.com/metacubex/mihomo/component/ca     (CA pool for HTTPS probes)
+  github.com/metacubex/mihomo/constant         (ProxyAdapter interface, DefaultTestURL)
+  github.com/metacubex/mihomo/common/utils     (IntRanges, etc.)
+```
+
+## Why does this exist?
+
+mihomo is a full proxy application. We only want a one-shot latency probe.
+Forking the whole mihomo repository works but pulls in DNS, TUN, inbound
+listeners, geodata, rules, and the entire mihomo init() side-effect graph.
+
+node-latency imports mihomo's *protocol* code as a library but skips the
+mihomo main loop entirely. net result: one binary, no daemon, no system
+tunnel, no config file in `/etc`, no log file rotation — just a
+latency probe that runs and exits (or stays alive as an HTTP service if
+you ask it to).
+
+## License
+
+GPL-3.0, inherited from mihomo. See `LICENSE`. Per mihomo's original
+LICENSE clause, this project's name intentionally does not contain
+"mihomo".

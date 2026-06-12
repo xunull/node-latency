@@ -1,0 +1,146 @@
+# node-latency
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+极简的 CLI + HTTP API,用于从 机场 订阅链接或 mihomo 风格的配置文件测量代理节点的延迟。
+
+复用 mihomo 的协议实现和 URLTest 流水线,但 **不启动** mihomo 的 tunnel / inbound / DNS / TUN 子系统 —— 纯一次性延迟探测。
+
+## 功能
+
+1. 从以下来源之一加载代理:
+   - HTTP(S) 订阅链接(`-url`,返回 base64 URI 列表或 mihomo 配置)
+   - 本地 YAML 文件(`-file`,mihomo `proxies:` 格式)
+   - 本地 JSON 文件(`-file`,mihomo JSON 配置)
+2. 通过 mihomo 的 `adapter.ParseProxy` 构建代理对象(SS / VMess / VLESS / Trojan / Hysteria / SOCKS5 / HTTP / Snell / WireGuard / TUIC / ...)。
+3. 对每个代理,先拨号再向测试 URL(默认 `https://www.gstatic.com/generate_204`)发送 HEAD 请求,测量往返时延。默认并发 50,每代理超时 5s。
+4. 输出按延迟升序排列的表格(存活优先,失败排后),或通过 `-output json` 输出 JSON。
+
+默认情况下,node-latency 使用 **两次 HEAD 测量的"热"延迟**(与 ClashX / Clash Verge / metacubexd 默认显示的数值一致)。这反映的是代理已经连上之后的真实体验,而非冷连接下虚高 5-10 倍的数字。如需冷连接测量,加 `--unified-delay=false`,或调用 API 时传 `{"unifiedDelay": false}`。
+
+## 安装 / 编译
+
+```bash
+cd node-latency
+go build -o node-latency .
+```
+
+产物约 40 MB,因为它间接链接了完整的 mihomo 协议实现图(sing-*、quic-go、mieru 等)。首次编译需要 1-2 分钟来下载依赖。
+
+## 用法
+
+```bash
+# 测试订阅链接
+./node-latency -url https://airport.example.com/sub
+
+# 测试本地 mihomo 配置
+./node-latency -file ./proxies.yaml
+
+# 按名称正则过滤
+./node-latency -url ... -filter '香港|HK|🇭🇰'
+
+# 按代理类型过滤
+./node-latency -url ... -type ss,vmess,trojan
+
+# 输出 JSON
+./node-latency -url ... -output json
+
+# 探测非默认 URL
+./node-latency -url ... -test-url https://www.cloudflare.com/cdn-cgi/trace
+
+# 调整并发数 / 超时
+./node-latency -url ... -concurrency 100 -timeout 3s
+```
+
+## CLI 参数
+
+| 参数 | 默认值 | 说明 |
+|------|---------|------|
+| `-url` | (空) | 订阅链接 |
+| `-file` | (空) | 本地配置文件(YAML/JSON) |
+| `-test-url` | `https://www.gstatic.com/generate_204` | 通过每个代理 HEAD 的目标 URL |
+| `-concurrency` | 50 | 最大并发探测数 |
+| `-timeout` | 5s | 每代理拨号+HEAD 超时 |
+| `-filter` | (空) | 名称正则(Go RE2)—— 仅保留匹配项 |
+| `-exclude-filter` | (空) | 名称正则 —— 排除匹配项 |
+| `-type` | (空) | 逗号分隔的代理类型白名单(如 `ss,vmess,trojan`);支持短名(`ss`、`hy2`、`wg` 等) |
+| `-unified-delay` | `true` | 发送两次 HEAD 并报告"热"延迟(与 ClashX/Verge 一致)。传 `--unified-delay=false` 改回冷连接测量 |
+| `-debug-timing` | `false` | 在输出中包含拨号 / 第一次 HEAD / 第二次 HEAD 的毫秒数 |
+| `-output` | `table` | `table` 或 `json` |
+| `-max-wait` | 3m | 整个流程的硬性超时 |
+| `-api` | (空) | 若设置,同时在该地址启动 HTTP API(如 `:8888`) |
+
+## HTTP API
+
+传入 `-api :PORT` 后,二进制常驻并提供:
+
+```
+GET  /health     → {"status":"ok"}
+POST /test       → 请求体 + JSON 响应
+```
+
+### POST /test 请求
+
+```json
+{
+  "subscription": "https://...",   // 或
+  "file": "./proxies.yaml",
+  "testUrl": "https://...",        // 可选,默认 generate_204
+  "concurrency": 50,               // 可选
+  "timeoutMs": 5000,               // 可选
+  "filter": "香港|HK",              // 可选
+  "excludeFilter": "test",         // 可选
+  "type": "ss,vmess,trojan",       // 可选
+  "unifiedDelay": true,            // 可选;省略 = 默认(true),false = 冷延迟
+  "debugTiming": false,            // 可选
+  "maxWaitSeconds": 180            // 可选,handler 硬性上限
+}
+```
+
+### POST /test 响应
+
+```json
+{
+  "format": "subscription",
+  "count": 87,
+  "alive": 84,
+  "durationMs": 6421,
+  "results": [
+    { "name": "HK-01", "type": "Vmess",    "delay": 42,  "alive": true,  "testUrl": "...", "durationMs": 65 },
+    { "name": "US-02", "type": "Trojan",   "delay": 158, "alive": true,  "testUrl": "...", "durationMs": 201 },
+    { "name": "JP-03", "type": "Shadowsocks", "delay": 0, "alive": false, "error": "...", "testUrl": "...", "durationMs": 5001 }
+  ]
+}
+```
+
+## 架构
+
+```
+main.go                         (CLI 入口 + 信号处理)
+internal/
+  convert/   (vendored)         复制自 mihomo common/convert/{base64,converter,util,v}.go
+                                把 mihomo/log 依赖替换为标准库 log
+  source/source.go              HTTP/文件加载,格式自动嗅探,BuildProxies
+  latency/urltest.go            来自 mihomo adapter/adapter.go 的 URLTest,移除了
+                                (*Proxy) 包装状态和 UnifiedDelay 二次 HEAD
+  latency/runner.go             errgroup.SetLimit(N) 并发探测,排序后的结果
+  latency/filter.go             名称正则 + 类型白名单(支持短名别名)
+  api/server.go                 net/http 服务,/test + /health
+
+mihomo 远程 import:
+  github.com/metacubex/mihomo/adapter          (ParseProxy)
+  github.com/metacubex/mihomo/adapter/outbound (所有协议实现)
+  github.com/metacubex/mihomo/component/ca     (HTTPS 探测的 CA 池)
+  github.com/metacubex/mihomo/constant         (ProxyAdapter 接口,DefaultTestURL)
+  github.com/metacubex/mihomo/common/utils     (IntRanges 等)
+```
+
+## 为什么有这个项目
+
+mihomo 是一个完整的代理应用,我们只想做一个一次性的延迟探测工具。直接 fork 整个 mihomo 仓库确实能跑,但会拖入 DNS、TUN、入站监听、地理数据、规则以及整套 mihomo 的 `init()` 副作用链。
+
+node-latency 把 mihomo 的 *协议* 代码当作库来 import,但完全跳过 mihomo 的主循环。最终结果:一个二进制文件,无守护进程、无系统 TUN、无 `/etc` 下的配置文件、无日志轮转 —— 就是一个跑完就退出的延迟探测器(需要的话,加 `-api` 还能常驻为 HTTP 服务)。
+
+## 协议
+
+GPL-3.0,继承自 mihomo。详见 `LICENSE`。根据 mihomo 原 LICENSE 的条款,本项目名称刻意不包含 "mihomo"。
