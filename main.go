@@ -21,11 +21,11 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/xunull/node-latency/internal/api"
 	"github.com/xunull/node-latency/internal/latency"
+	"github.com/xunull/node-latency/internal/output"
 	"github.com/xunull/node-latency/internal/source"
 
 	C "github.com/metacubex/mihomo/constant"
@@ -48,6 +48,7 @@ func main() {
 		format        = flag.String("output", "table", "output format: table or json")
 		unifiedDelay  = flag.Bool("unified-delay", true, "send a second HEAD and report warm latency, matching mihomo's unified-delay: true and what ClashX/Clash Verge display by default. Pass --unified-delay=false to get the cold-connection measurement instead (includes TCP+TLS+protocol handshake + first request).")
 		debugTiming   = flag.Bool("debug-timing", false, "include dial/first/second ms in the output (table adds 3 columns, JSON adds 3 fields)")
+		noColor       = flag.Bool("no-color", false, "suppress ANSI color codes in the table (useful when piping to files or non-TTY)")
 	)
 	flag.Parse()
 
@@ -123,7 +124,7 @@ func main() {
 
 	results := latency.RunAll(runCtx, proxies, cfg)
 
-	if err := emit(*format, source_, results, *debugTiming); err != nil {
+	if err := emit(*format, source_, results, *debugTiming, *noColor); err != nil {
 		die("emit: %v", err)
 	}
 
@@ -142,7 +143,7 @@ func main() {
 
 var apiSrv *http.Server
 
-func emit(format, sourceLabel string, results []latency.RunResult, debugTiming bool) error {
+func emit(format, sourceLabel string, results []latency.RunResult, debugTiming, noColor bool) error {
 	switch format {
 	case "json":
 		enc := json.NewEncoder(os.Stdout)
@@ -152,52 +153,10 @@ func emit(format, sourceLabel string, results []latency.RunResult, debugTiming b
 			Results []latency.RunResult `json:"results"`
 		}{Source: sourceLabel, Results: results})
 	case "table":
-		return emitTable(os.Stdout, results, debugTiming)
+		return output.RenderTable(os.Stdout, results, debugTiming, noColor)
 	default:
 		return fmt.Errorf("unknown output format: %s", format)
 	}
-}
-
-func emitTable(w *os.File, results []latency.RunResult, debugTiming bool) error {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	header := "STATUS\tNAME\tTYPE\tDELAY (ms)\tDURATION (ms)\tERROR"
-	if debugTiming {
-		header = "STATUS\tNAME\tTYPE\tDELAY\tDIAL\tFIRST\tSECOND\tDURATION\tERROR"
-	}
-	if _, err := fmt.Fprintln(tw, header); err != nil {
-		return err
-	}
-	for _, r := range results {
-		status := "ALIVE"
-		if !r.Alive {
-			status = "DEAD"
-		}
-		errStr := r.Error
-		if len(errStr) > 60 {
-			errStr = errStr[:57] + "..."
-		}
-		if debugTiming {
-			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
-				status, r.Name, r.Type, r.Delay, r.DialMs, r.FirstReqMs, r.SecondReqMs, r.Duration, errStr); err != nil {
-				return err
-			}
-		} else {
-			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\n",
-				status, r.Name, r.Type, r.Delay, r.Duration, errStr); err != nil {
-				return err
-			}
-		}
-	}
-	alive := 0
-	for _, r := range results {
-		if r.Alive {
-			alive++
-		}
-	}
-	if _, err := fmt.Fprintf(tw, "\n%d alive / %d total\n", alive, len(results)); err != nil {
-		return err
-	}
-	return tw.Flush()
 }
 
 func startAPIServer(addr string) {
