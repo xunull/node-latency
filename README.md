@@ -122,9 +122,58 @@ Sample steady-state output:
 | `-output` | `table` | `table` or `json` |
 | `-max-wait` | 3m | Overall wall clock cap |
 | `-api` | (empty) | If set, also start HTTP API on this address (e.g. `:8888`) |
+| `-subname` | (empty) | Use a named subscription from `~/.config/node-latency/config.yaml` (XDG-aware: `$XDG_CONFIG_HOME` wins). If `-url` is also set, `-url` wins and a warning is printed. See [Configuration file](#configuration-file) below for the schema. |
 | `-watch` | `0` | If > 0, re-run probe every interval and print only state changes. Examples: `-watch 30s`, `-watch 5m`. |
 | `-watch-heartbeat` | `0` | If > 0, print a heartbeat line every N ticks of quiet (alive/total + ticks since last change). `0` (default) = never. |
 | `-watch-degradation-threshold` | `30` | Report a "degraded" event when latency drifts up by more than N% of the previous value. |
+
+## Configuration file
+
+If you have 2-3 subscriptions you cycle through, save them in `~/.config/node-latency/config.yaml` and pick one with `-subname <name>` instead of typing the URL each time.
+
+Path is XDG-aware: `$XDG_CONFIG_HOME/node-latency/config.yaml` (Linux) or `$HOME/.config/node-latency/config.yaml` (macOS / unset XDG). One file. YAML only.
+
+```yaml
+subscription:
+  - name: home
+    url: https://airport-a.example.com/sub
+    filter: '香港|HK'          # optional, same semantics as -filter
+    excludeFilter: '测试|过期'  # optional, same as -exclude-filter
+    type: ss,vmess             # optional, same as -type
+
+  - name: work
+    url: https://airport-b.example.com/sub
+
+  - name: backup
+    url: https://airport-c.example.com/sub
+```
+
+**Usage:**
+
+```bash
+# Use the named "home" sub (filter + type come from the config)
+./node-latency -subname home
+
+# CLI filter overrides the sub's filter
+./node-latency -subname home -filter '日本|JP'
+
+# -url still works directly (config is ignored)
+./node-latency -url https://...
+
+# -file still works directly (config is ignored)
+./node-latency -file ./proxies.yaml
+```
+
+**Precedence (first match wins):**
+
+1. `-url` (config ignored; if `-subname` also set, a warning is printed)
+2. `-subname <name>` (looks up in config)
+3. `-file` (config ignored)
+4. error: `must provide -url, -subname, or -file`
+
+**Per-sub filter resolution:** within a chosen source, CLI `-filter` / `-exclude-filter` / `-type` win when set (non-empty); otherwise the matching field from the config sub applies. If you want to clear a config filter explicitly, edit the config or set the value to `.*` (no-op regex).
+
+**Limitations:** API mode (`-api`) and config don't interact — the request body still requires explicit `url` or `file`. Watch mode reads the config once at startup; restart the binary if you edit the config.
 
 ## HTTP API
 
@@ -190,21 +239,3 @@ mihomo remote import:
   github.com/metacubex/mihomo/constant         (ProxyAdapter interface, DefaultTestURL)
   github.com/metacubex/mihomo/common/utils     (IntRanges, etc.)
 ```
-
-## Why does this exist?
-
-mihomo is a full proxy application. We only want a one-shot latency probe.
-Forking the whole mihomo repository works but pulls in DNS, TUN, inbound
-listeners, geodata, rules, and the entire mihomo init() side-effect graph.
-
-node-latency imports mihomo's *protocol* code as a library but skips the
-mihomo main loop entirely. net result: one binary, no daemon, no system
-tunnel, no config file in `/etc`, no log file rotation — just a
-latency probe that runs and exits (or stays alive as an HTTP service if
-you ask it to).
-
-## License
-
-GPL-3.0, inherited from mihomo. See `LICENSE`. Per mihomo's original
-LICENSE clause, this project's name intentionally does not contain
-"mihomo".

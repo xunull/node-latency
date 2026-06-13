@@ -24,6 +24,8 @@ go test ./...                        # fast — tests use a fakeProxy, no real d
 ./node-latency -url ... -output json
 ./node-latency -url ... -api :8888    # also start HTTP API (Ctrl-C to stop)
 ./node-latency -url ... -watch 30s    # long-running monitor, prints only diffs (Ctrl-C to stop)
+./node-latency -subname home    # use a named subscription from ~/.config/node-latency/config.yaml
+./node-latency -url ... -watch 30s -watch-heartbeat 5    # monitor + 5-tick heartbeat
 ```
 
 Default test URL is `https://www.gstatic.com/generate_204`. Per-proxy timeout 5s, concurrency 50.
@@ -39,6 +41,7 @@ internal/latency/urltest.go             VENDORED mihomo adapter URLTest, strippe
 internal/latency/runner.go              errgroup.SetLimit(N) concurrent probe, sorted output
 internal/latency/filter.go              name regex + type allowlist (short-name aliases: ss/hy2/wg/...)
 internal/latency/watch.go               OPT-IN (-watch flag): ticker loop, diff events, 1s clean shutdown
+internal/config/config.go               OPT-IN (-subname flag): XDG-aware config file load + first-match resolution (-url > -subname > -file)
 internal/api/server.go                  net/http: POST /test, GET /health (no state)
 ```
 

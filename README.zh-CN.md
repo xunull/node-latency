@@ -101,9 +101,58 @@ go build -o node-latency .
 | `-output` | `table` | `table` 或 `json` |
 | `-max-wait` | 3m | 整个流程的硬性超时 |
 | `-api` | (空) | 若设置,同时在该地址启动 HTTP API(如 `:8888`) |
+| `-subname` | (空) | 从 `~/.config/node-latency/config.yaml` 取一个命名订阅(XDG 感知:优先用 `$XDG_CONFIG_HOME`)。若同时设了 `-url`,`-url` 胜并打 warn。schema 见 [配置文件](#配置文件) |
 | `-watch` | `0` | 若 > 0,按该间隔重复探测,只打印状态变化。例:`-watch 30s`、`-watch 5m` |
 | `-watch-heartbeat` | `0` | 若 > 0,每 N 个静默 tick 打一次心跳(存活/总数 + 距上次变化的 tick 数)。`0`(默认)= 从不 |
 | `-watch-degradation-threshold` | `30` | 延迟相对上次值上涨超过 N% 时报 "degraded" 事件 |
+
+## 配置文件
+
+如果你有 2-3 个订阅轮换着用,把它们存到 `~/.config/node-latency/config.yaml`,用 `-subname <name>` 选一个,不用每次都打 URL。
+
+路径遵循 XDG:`$XDG_CONFIG_HOME/node-latency/config.yaml`(Linux)或 `$HOME/.config/node-latency/config.yaml`(macOS / 未设 XDG)。一个文件,只支持 YAML。
+
+```yaml
+subscription:
+  - name: home
+    url: https://airport-a.example.com/sub
+    filter: '香港|HK'          # 可选,语义同 -filter
+    excludeFilter: '测试|过期'  # 可选,语义同 -exclude-filter
+    type: ss,vmess             # 可选,语义同 -type
+
+  - name: work
+    url: https://airport-b.example.com/sub
+
+  - name: backup
+    url: https://airport-c.example.com/sub
+```
+
+**用法:**
+
+```bash
+# 用命名 sub "home"(filter + type 来自 config)
+./node-latency -subname home
+
+# CLI filter 覆盖 config 的
+./node-latency -subname home -filter '日本|JP'
+
+# -url 仍能直接用(config 被忽略)
+./node-latency -url https://...
+
+# -file 也能直接用(config 被忽略)
+./node-latency -file ./proxies.yaml
+```
+
+**优先级(首个胜出):**
+
+1. `-url`(config 被忽略;若同时给 `-subname` 打 warn)
+2. `-subname <name>`(从 config 查)
+3. `-file`(config 被忽略)
+4. 报错:`must provide -url, -subname, or -file`
+
+**单 sub 内的 filter 解析:**CLI 的 `-filter` / `-exclude-filter` / `-type` 设置了(非空)就胜;否则用 config sub 对应字段。要显式清掉 config 的 filter,改 config 或设成 `.*`(无操作的正则)。
+
+**限制:**API 模式(`-api`)与 config 不交互 —— 请求体仍需显式 `url` 或 `file`。Watch 模式启动时读一次 config;改 config 后重启 binary。
 
 ## HTTP API
 
@@ -169,13 +218,3 @@ mihomo 远程 import:
   github.com/metacubex/mihomo/constant         (ProxyAdapter 接口,DefaultTestURL)
   github.com/metacubex/mihomo/common/utils     (IntRanges 等)
 ```
-
-## 为什么有这个项目
-
-mihomo 是一个完整的代理应用,我们只想做一个一次性的延迟探测工具。直接 fork 整个 mihomo 仓库确实能跑,但会拖入 DNS、TUN、入站监听、地理数据、规则以及整套 mihomo 的 `init()` 副作用链。
-
-node-latency 把 mihomo 的 *协议* 代码当作库来 import,但完全跳过 mihomo 的主循环。最终结果:一个二进制文件,无守护进程、无系统 TUN、无 `/etc` 下的配置文件、无日志轮转 —— 就是一个跑完就退出的延迟探测器(需要的话,加 `-api` 还能常驻为 HTTP 服务)。
-
-## 协议
-
-GPL-3.0,继承自 mihomo。详见 `LICENSE`。根据 mihomo 原 LICENSE 的条款,本项目名称刻意不包含 "mihomo"。

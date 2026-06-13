@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/xunull/node-latency/internal/api"
+	"github.com/xunull/node-latency/internal/config"
 	"github.com/xunull/node-latency/internal/latency"
 	"github.com/xunull/node-latency/internal/output"
 	"github.com/xunull/node-latency/internal/source"
@@ -52,14 +53,9 @@ func main() {
 		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json and -api (D3).")
 		watchHeartbeat = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
 		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
+		subname = flag.String("subname", "", "use a named subscription from ~/.config/node-latency/config.yaml (XDG-aware). If -url is also set, -url wins and a warning is printed. See `internal/config` for the schema.")
 	)
 	flag.Parse()
-
-	if *subscription == "" && *filePath == "" {
-		fmt.Fprintln(os.Stderr, "must provide -url or -file")
-		flag.Usage()
-		os.Exit(2)
-	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -67,18 +63,32 @@ func main() {
 	runCtx, runCancel := context.WithTimeout(ctx, *maxWait)
 	defer runCancel()
 
+	// Resolve source: -url > -subname(config) > -file > error. Inside
+	// the config package so resolution is unit-tested (not process-spawned).
+	resolved, err := config.ResolveSource(config.ResolveOpts{
+		URL:           *subscription,
+		Subname:       *subname,
+		FilePath:      *filePath,
+		Filter:        *filter,
+		ExcludeFilter: *exclude,
+		Type:          *types,
+		Writer:        os.Stderr,
+	})
+	if err != nil {
+		die("source: %v", err)
+	}
+
 	// Load bytes
 	var (
-		buf    []byte
+		buf      []byte
 		source_ string
-		err    error
 	)
-	if *subscription != "" {
-		buf, err = source.LoadHTTP(runCtx, *subscription)
-		source_ = "subscription"
-	} else {
-		buf, err = source.LoadFile(*filePath)
+	if resolved.IsFile {
+		buf, err = source.LoadFile(resolved.Source)
 		source_ = "file"
+	} else {
+		buf, err = source.LoadHTTP(runCtx, resolved.Source)
+		source_ = "subscription"
 	}
 	if err != nil {
 		die("load: %v", err)
@@ -106,8 +116,9 @@ func main() {
 	testURLs := strings.Split(*testURL, ",")
 	firstURL := strings.TrimSpace(testURLs[0])
 
-	// Build filter
-	flt, err := latency.CompileFilter(*filter, *exclude, *types)
+	// Build filter using values resolved by config.ResolveSource: CLI flag
+	// wins when set, otherwise the subscription's value applies.
+	flt, err := latency.CompileFilter(resolved.Filter, resolved.ExcludeFilter, resolved.Type)
 	if err != nil {
 		die("filter: %v", err)
 	}
