@@ -52,6 +52,38 @@ go build -o node-latency .
 ./node-latency -url ... -concurrency 100 -timeout 3s
 ```
 
+## Watch 模式
+
+默认情况下 node-latency 跑一次就退出。加 `-watch <duration>` 后它会进入循环,**只打印差异** —— 适合挂在一个 tmux 面板里看「哪些节点变了」,而不是每 N 秒重复刷同一张表。
+
+```bash
+# 每 30 秒探测一次,首次打印全表,之后只显示变化
+./node-latency -url ... -watch 30s
+
+# 调高延迟漂移灵敏度:延迟变动 > 20% 即报
+./node-latency -url ... -watch 1m -watch-degradation-threshold 20
+
+# 每 5 个静默 tick 打一次心跳(0 = 从不打,默认值)
+./node-latency -url ... -watch 1m -watch-heartbeat 5
+```
+
+稳态输出示例:
+
+```
+14:32:01  HK-01  died — dial tcp 1.2.3.4:443: i/o timeout
+14:32:31  HK-01  recovered @ 42ms
+14:32:31  US-03  degraded 200ms → 280ms (+40%)
+14:32:31  — heartbeat: 38 alive / 40 total (ticks since last change: 5) —
+```
+
+### Watch 模式限制
+
+- `-watch` 与 `-output json`、`-api` 不兼容。若需要持续 JSON 输出,用 shell 循环或 cron 包一次性模式:
+  `while true; do ./node-latency -url ... -output json >> log.jsonl; sleep 30; done`。
+- 第一个 tick 始终打印全表(给你基线)。之后的 tick 在没有变化时完全静默。
+- "变化"的定义:存活 → 死亡,死亡 → 存活,或延迟**上升**超过阈值(默认 30%,可调)。延迟变快是静默的 —— "degraded" 按定义就是变慢;独立的 "improved" 事件可能后续版本提供。
+- 干净退出时(Ctrl-C 或 `SIGTERM`)打印一条 `— summary —` 行。Watch 在收到信号后 1 秒内退出。
+
 ## CLI 参数
 
 | 参数 | 默认值 | 说明 |
@@ -69,6 +101,9 @@ go build -o node-latency .
 | `-output` | `table` | `table` 或 `json` |
 | `-max-wait` | 3m | 整个流程的硬性超时 |
 | `-api` | (空) | 若设置,同时在该地址启动 HTTP API(如 `:8888`) |
+| `-watch` | `0` | 若 > 0,按该间隔重复探测,只打印状态变化。例:`-watch 30s`、`-watch 5m` |
+| `-watch-heartbeat` | `0` | 若 > 0,每 N 个静默 tick 打一次心跳(存活/总数 + 距上次变化的 tick 数)。`0`(默认)= 从不 |
+| `-watch-degradation-threshold` | `30` | 延迟相对上次值上涨超过 N% 时报 "degraded" 事件 |
 
 ## HTTP API
 

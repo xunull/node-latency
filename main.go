@@ -49,6 +49,9 @@ func main() {
 		unifiedDelay  = flag.Bool("unified-delay", true, "send a second HEAD and report warm latency, matching mihomo's unified-delay: true and what ClashX/Clash Verge display by default. Pass --unified-delay=false to get the cold-connection measurement instead (includes TCP+TLS+protocol handshake + first request).")
 		debugTiming   = flag.Bool("debug-timing", false, "include dial/first/second ms in the output (table adds 3 columns, JSON adds 3 fields)")
 		noColor       = flag.Bool("no-color", false, "suppress ANSI color codes in the table (useful when piping to files or non-TTY)")
+		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json and -api (D3).")
+		watchHeartbeat = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
+		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
 	)
 	flag.Parse()
 
@@ -120,6 +123,33 @@ func main() {
 	// If -api is set, start the API server in parallel; do not block on it.
 	if *apiAddr != "" {
 		startAPIServer(*apiAddr)
+	}
+
+	if *watch > 0 {
+		if *format == "json" {
+			die("watch mode is incompatible with -output json; use cron + curl for JSON")
+		}
+		if *apiAddr != "" {
+			die("watch mode is incompatible with -api; use cron + curl for HTTP")
+		}
+		err := latency.Watch(runCtx, latency.WatchOptions{
+			Config:         cfg,
+			Proxies:        proxies,
+			Interval:       *watch,
+			DegradationPct: *watchDegradationThreshold,
+			HeartbeatTicks: *watchHeartbeat,
+			Writer:         os.Stdout,
+			ErrWriter:      os.Stderr,
+			OnFirstTick: func(results []latency.RunResult) {
+				if err := emit("table", source_, results, *debugTiming, *noColor); err != nil {
+					die("emit: %v", err)
+				}
+			},
+		})
+		if err != nil {
+			die("watch: %v", err)
+		}
+		return
 	}
 
 	results := latency.RunAll(runCtx, proxies, cfg)

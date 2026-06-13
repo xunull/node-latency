@@ -12,8 +12,8 @@ go test ./...                        # fast — tests use a fakeProxy, no real d
 ```
 
 - First build is **slow (1–2 min)** — `go.sum` pulls the full mihomo protocol graph (sing-*, quic-go, mieru, wireguard-go, ...). Subsequent builds are fast.
-- A pre-built `node-latency` binary is currently sitting untracked in the working tree (~38 MB). It is **not** in `.gitignore` and not part of the v0.1 commit — do not `git add` it. Add `/node-latency` to `.gitignore` if you do another build.
-- No `Makefile`, no `Dockerfile`, no linter/formatter config, no CI workflows (`.github/` does not exist), no pre-commit hooks, no `go.work`. The repo is intentionally bare-bones.
+- The built `node-latency` binary is gitignored (`e26af18` added it). `git status` does not show it; you can leave it in the working tree between builds.
+- No `Dockerfile`, no linter/formatter config, no CI workflows (`.github/` does not exist), no pre-commit hooks, no `go.work`. The repo is intentionally bare-bones. A `Makefile` was added in `761bc0b` with `build`, `test`, `verify`, `run` targets.
 
 ## Quick usage
 
@@ -23,6 +23,7 @@ go test ./...                        # fast — tests use a fakeProxy, no real d
 ./node-latency -url ... -filter '香港|HK' -type ss,vmess
 ./node-latency -url ... -output json
 ./node-latency -url ... -api :8888    # also start HTTP API (Ctrl-C to stop)
+./node-latency -url ... -watch 30s    # long-running monitor, prints only diffs (Ctrl-C to stop)
 ```
 
 Default test URL is `https://www.gstatic.com/generate_204`. Per-proxy timeout 5s, concurrency 50.
@@ -37,6 +38,7 @@ internal/convert/{base64,converter,util,v}.go
 internal/latency/urltest.go             VENDORED mihomo adapter URLTest, stripped of (*Proxy) state
 internal/latency/runner.go              errgroup.SetLimit(N) concurrent probe, sorted output
 internal/latency/filter.go              name regex + type allowlist (short-name aliases: ss/hy2/wg/...)
+internal/latency/watch.go               OPT-IN (-watch flag): ticker loop, diff events, 1s clean shutdown
 internal/api/server.go                  net/http: POST /test, GET /health (no state)
 ```
 
@@ -46,6 +48,7 @@ internal/api/server.go                  net/http: POST /test, GET /health (no st
 
 1. **Default `--unified-delay=true` (2-HEAD warm latency).** This matches what ClashX / Clash Verge / metacubexd display by default. Cold-connection latency is 5–10× higher than what users actually experience when their proxy is already connected. Use `--unified-delay=false` (or `"unifiedDelay": false` in the API) to recover the legacy single-HEAD measurement. The API uses `*bool` for this field so `null` ≠ `false`.
 2. **No subsystem init.** The whole point of the project is to skip mihomo's main loop (DNS, TUN, inbound listeners, geodata, rules). Do not add `import` lines that pull in `mihomo/hub`, `mihomo/tunnel`, `mihomo/dns`, or `mihomo/component/geodata` — that defeats the design.
+3. **Watch mode is CLI-only.** `-watch` is incompatible with `-output json` and `-api`. If you want JSON continuously, wrap the one-shot mode in cron + `>> log.jsonl`. The watch loop reuses `internal/latency.RunAll`; it does not know about `output.RenderTable` (avoids an import cycle). The first-tick render is delegated to `main.go` via `WatchOptions.OnFirstTick`.
 
 ## Vendored mihomo files (modify with care)
 
@@ -70,6 +73,7 @@ Hard cap on a single `/test` call is `DefaultMaxWaitSeconds = 180` (override per
 
 - `internal/latency/urltest_test.go` uses a `fakeProxy` (defined in-file) whose `DialContext` deliberately fails. Tests verify Options/Result plumbing, not real dial behavior. Pattern: pass the fake to `URLTest` and assert which fields are populated.
 - `internal/convert/converter_test.go` round-trips ss:// and vmess:// URIs through `ConvertsV2Ray`.
+- `internal/latency/watch_diff_test.go`, `watch_state_test.go`, `watch_loop_test.go`, `watch_integration_test.go` test the watch loop with the same `fakeProxy`. **Test timing gotcha**: `fakeProxy.DialContext` does `time.Sleep(10ms)` then returns error. Watch tests use `Interval=20ms` (2× probe latency) for stable headroom — interval=5ms trips fail-fast on scheduler variance.
 - No integration tests, no fuzz tests, no benchmarks. The runner and API handler are not unit-tested — they require either real proxies or extensive mocking.
 - Subscription fetch uses `source.HTTPClient` (a package-level `*http.Client`); tests can swap it.
 
@@ -85,7 +89,6 @@ Hard cap on a single `/test` call is `DefaultMaxWaitSeconds = 180` (override per
 ## What NOT to do
 
 - Don't rename the project to anything containing "mihomo" — LICENSE violation.
-- Don't `git add` the `node-latency` binary (38 MB, currently untracked).
 - Don't add a linter/formatter/CI without checking with the maintainer — the repo is intentionally minimal.
 - Don't add `vendor/` (it is commented out in `.gitignore`); rely on `go.sum` instead.
 - Don't refactor `internal/convert/*` casually — it's vendored upstream code.

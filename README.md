@@ -65,6 +65,46 @@ is 1-2 minutes due to dependency downloads.
 ./node-latency -url ... -concurrency 100 -timeout 3s
 ```
 
+## Watch mode
+
+By default node-latency runs once and exits. With `-watch <duration>` it
+loops and prints only the diffs — so you can leave it running in a tmux
+pane and see *what changed*, not the same table every N seconds.
+
+```bash
+# Probe every 30s, print the full table once, then only state changes
+./node-latency -url ... -watch 30s
+
+# Tighter latency drift detection: report if delay moves > 20%
+./node-latency -url ... -watch 1m -watch-degradation-threshold 20
+
+# Print a heartbeat every 5 ticks of quiet (0 = never, default)
+./node-latency -url ... -watch 1m -watch-heartbeat 5
+```
+
+Sample steady-state output:
+
+```
+14:32:01  HK-01  died — dial tcp 1.2.3.4:443: i/o timeout
+14:32:31  HK-01  recovered @ 42ms
+14:32:31  US-03  degraded 200ms → 280ms (+40%)
+14:32:31  — heartbeat: 38 alive / 40 total (ticks since last change: 5) —
+```
+
+### Watch-mode restrictions
+
+- `-watch` is incompatible with `-output json` and `-api`. If you want
+  JSON continuously, wrap the one-shot mode in a shell loop or cron:
+  `while true; do ./node-latency -url ... -output json >> log.jsonl; sleep 30; done`.
+- The first tick always prints the full table (so you have a baseline).
+  Subsequent ticks are silent unless something changes.
+- A "change" is: alive → dead, dead → alive, or latency drift **upward**
+  past threshold (default 30%, configurable). Latency getting faster
+  is silent — "degraded" by definition means slower. A separate
+  "improved" event may land in a v2.
+- A `— summary —` line is printed on clean shutdown (Ctrl-C or `SIGTERM`).
+  Watch exits within 1s of the signal.
+
 ## CLI flags
 
 | Flag | Default | Meaning |
@@ -82,6 +122,9 @@ is 1-2 minutes due to dependency downloads.
 | `-output` | `table` | `table` or `json` |
 | `-max-wait` | 3m | Overall wall clock cap |
 | `-api` | (empty) | If set, also start HTTP API on this address (e.g. `:8888`) |
+| `-watch` | `0` | If > 0, re-run probe every interval and print only state changes. Examples: `-watch 30s`, `-watch 5m`. |
+| `-watch-heartbeat` | `0` | If > 0, print a heartbeat line every N ticks of quiet (alive/total + ticks since last change). `0` (default) = never. |
+| `-watch-degradation-threshold` | `30` | Report a "degraded" event when latency drifts up by more than N% of the previous value. |
 
 ## HTTP API
 
