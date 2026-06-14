@@ -78,7 +78,7 @@ go build -o node-latency .
 
 ### Watch 模式限制
 
-- `-watch` 与 `-output json`、`-api` 不兼容。若需要持续 JSON 输出,用 shell 循环或 cron 包一次性模式:
+- `-watch` 与 `-output json`、`-api`、批量模式(`-subname all` 或逗号分隔)不兼容。若需要持续 JSON 输出,用 shell 循环或 cron 包一次性模式:
   `while true; do ./node-latency -url ... -output json >> log.jsonl; sleep 30; done`。
 - 第一个 tick 始终打印全表(给你基线)。之后的 tick 在没有变化时完全静默。
 - "变化"的定义:存活 → 死亡,死亡 → 存活,或延迟**上升**超过阈值(默认 30%,可调)。延迟变快是静默的 —— "degraded" 按定义就是变慢;独立的 "improved" 事件可能后续版本提供。
@@ -101,8 +101,9 @@ go build -o node-latency .
 | `-output` | `table` | `table` 或 `json` |
 | `-max-wait` | 3m | 整个流程的硬性超时 |
 | `-api` | (空) | 若设置,同时在该地址启动 HTTP API(如 `:8888`) |
-| `-subname` | (空) | 从 `~/.config/node-latency/config.yaml` 取一个命名订阅(XDG 感知:优先用 `$XDG_CONFIG_HOME`)。若同时设了 `-url`,`-url` 胜并打 warn。schema 见 [配置文件](#配置文件) |
-| `-watch` | `0` | 若 > 0,按该间隔重复探测,只打印状态变化。例:`-watch 30s`、`-watch 5m` |
+| `-subname` | (空) | 从 `~/.config/node-latency/config.yaml` 取一个命名订阅(XDG 感知:优先用 `$XDG_CONFIG_HOME`)。若同时设了 `-url`,`-url` 胜并打 warn。`"all"` 或逗号分隔的名字(`a,b,c`)启用 [批量模式](#批量模式)。schema 见 [配置文件](#配置文件) |
+| `-batch-concurrency` | `0` | 批量模式下跨所有订阅的总在飞探测上限。`0`(默认)= 用 `-concurrency`。单订阅模式忽略 |
+| `-watch` | `0` | 若 > 0,按该间隔重复探测,只打印状态变化。例:`-watch 30s`、`-watch 5m`。与批量模式、`-output json`、`-api` 不兼容 |
 | `-watch-heartbeat` | `0` | 若 > 0,每 N 个静默 tick 打一次心跳(存活/总数 + 距上次变化的 tick 数)。`0`(默认)= 从不 |
 | `-watch-degradation-threshold` | `30` | 延迟相对上次值上涨超过 N% 时报 "degraded" 事件 |
 
@@ -154,6 +155,50 @@ subscription:
 
 **限制:**API 模式(`-api`)与 config 不交互 —— 请求体仍需显式 `url` 或 `file`。Watch 模式启动时读一次 config;改 config 后重启 binary。
 
+## 批量模式
+
+一次跑多个订阅。`-subname all` 跑 config 里的所有 sub;`-subname home,work,backup` 跑逗号分隔的子集。每个 sub 一段(标题、摘要行、表)。
+
+```bash
+# 探测 config 里的全部订阅
+./node-latency -subname all
+
+# 探测指定子集
+./node-latency -subname home,work
+
+# 给所有 sub 设一个总在飞探测上限(默认 = -concurrency)
+./node-latency -subname all -batch-concurrency 100
+```
+
+输出示例:
+
+```
+━━ home ━━
+home: 87 probes, 84 alive, 3 dead
+┌─... home 的表 ...─┘
+
+━━ work ━━
+work: 23 probes, 18 alive, 5 dead
+┌─... work 的表 ...─┘
+
+━━ backup ━━
+✗ backup (error: load: Get "https://airport-c.example.com/sub": dial tcp: lookup airport-c.example.com: no such host)
+```
+
+拉取 / 解析失败的 sub 打印 `✗ <name> (error: <原因>)` 占位,跳过该 sub,继续后续;binary 退出码 0(这是状态报告,不是 CI gate)。
+
+成功解析但 filter / type 把所有代理都过滤掉的 sub,打印 `<name>: 0 probes (no proxies matched filter/type)` 而非 `0/0/0`,这样能区分"过滤太严"和"源挂了"。
+
+**FIFO 并发:** `-batch-concurrency` 限制跨所有订阅的总在飞探测。3 个 sub + `-concurrency=10` `-batch-concurrency=10` 时,3 个 sub 加起来同时只跑 10 个。信号量是 FIFO —— 代理多的 sub 可能垄断,但 2-3 个 sub 时用户感觉不到。
+
+**限制:**批量模式与 `-watch`、`-api`、`-output json` 在 v1 不兼容。需要每个 sub 的 JSON,分开跑再拼:
+
+```bash
+for s in home work backup; do
+  ./node-latency -subname $s -output json
+done
+```
+
 ## HTTP API
 
 传入 `-api :PORT` 后,二进制常驻并提供:
@@ -200,15 +245,22 @@ POST /test       → 请求体 + JSON 响应
 ## 架构
 
 ```
-main.go                         (CLI 入口 + 信号处理)
+main.go                         (CLI 入口 + 信号处理;批量/watch/单订阅派发)
 internal/
   convert/   (vendored)         复制自 mihomo common/convert/{base64,converter,util,v}.go
                                 把 mihomo/log 依赖替换为标准库 log
   source/source.go              HTTP/文件加载,格式自动嗅探,BuildProxies
+  config/config.go              XDG 配置文件 + 命名订阅(Path, Load, Find, ResolveSources)
   latency/urltest.go            来自 mihomo adapter/adapter.go 的 URLTest,移除了
                                 (*Proxy) 包装状态和 UnifiedDelay 二次 HEAD
-  latency/runner.go             errgroup.SetLimit(N) 并发探测,排序后的结果
+  latency/runner.go             errgroup.SetLimit(N) 并发探测(RunOne 公开),RunAll 排序
+  latency/batch.go              RunBatch:用 FIFO 全局信号量并行探测 N 个源;per-source
+                                错误跳过但不致命
   latency/filter.go             名称正则 + 类型白名单(支持短名别名)
+  latency/watch.go              OPT-IN(-watch):ticker 循环、diff 事件、1s 干净退出
+  output/table.go               手写渲染器,uniseg 感知的 CJK 列宽
+  output/batch.go               RenderBatch:per-sub section 标题 + 摘要 + 表;
+                                失败 sub 占位 + 0 探测特殊处理
   api/server.go                 net/http 服务,/test + /health
 
 mihomo 远程 import:

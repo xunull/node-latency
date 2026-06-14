@@ -537,3 +537,94 @@ func TestPickValue_Unit(t *testing.T) {
 		t.Errorf("pickValue('','') = %q, want ''", got)
 	}
 }
+
+func TestResolveSources_AllReturnsEverySubInOrder(t *testing.T) {
+	writeTempConfig(t, `
+subscription:
+  - name: home
+    url: https://a.example.com/sub
+  - name: work
+    url: https://b.example.com/sub
+  - name: backup
+    url: https://c.example.com/sub
+`)
+	sources := ResolveSources(ResolveOpts{Subname: "all"})
+	if len(sources) != 3 {
+		t.Fatalf("len(sources)=%d, want 3", len(sources))
+	}
+	want := []string{"home", "work", "backup"}
+	for i, s := range sources {
+		if s.Err != nil {
+			t.Errorf("sources[%d].Err=%v, want nil", i, s.Err)
+		}
+		if s.Sub == nil || s.Sub.Name != want[i] {
+			t.Errorf("sources[%d] Sub.Name = %v, want %q", i, s.Sub, want[i])
+		}
+	}
+}
+
+func TestResolveSources_CommaListReturnsUserOrderWithPerElementErr(t *testing.T) {
+	writeTempConfig(t, `
+subscription:
+  - name: work
+    url: https://b.example.com/sub
+  - name: home
+    url: https://a.example.com/sub
+`)
+	sources := ResolveSources(ResolveOpts{Subname: "home,missing,work"})
+	if len(sources) != 3 {
+		t.Fatalf("len(sources)=%d, want 3", len(sources))
+	}
+	if sources[0].Err != nil || sources[0].Sub == nil || sources[0].Sub.Name != "home" {
+		t.Errorf("sources[0] = %+v, want home", sources[0])
+	}
+	if sources[1].Err == nil {
+		t.Error("sources[1].Err = nil, want not-found error for 'missing'")
+	}
+	if sources[2].Err != nil || sources[2].Sub == nil || sources[2].Sub.Name != "work" {
+		t.Errorf("sources[2] = %+v, want work", sources[2])
+	}
+}
+
+func TestResolveSources_AllEmptyConfigReturnsErr(t *testing.T) {
+	writeTempConfig(t, `subscription: []`+"\n")
+	sources := ResolveSources(ResolveOpts{Subname: "all"})
+	if len(sources) != 1 {
+		t.Fatalf("len(sources)=%d, want 1", len(sources))
+	}
+	if sources[0].Err == nil {
+		t.Error("sources[0].Err = nil, want 'no subscriptions' error")
+	}
+	if !strings.Contains(sources[0].Err.Error(), "no subscriptions") {
+		t.Errorf("Err = %q, want 'no subscriptions'", sources[0].Err)
+	}
+}
+
+func TestResolveSources_CommaWithAllRejects(t *testing.T) {
+	writeTempConfig(t, `
+subscription:
+  - name: home
+    url: https://a.example.com/sub
+`)
+	sources := ResolveSources(ResolveOpts{Subname: "home,all"})
+	if len(sources) != 2 {
+		t.Fatalf("len(sources)=%d, want 2", len(sources))
+	}
+	if sources[0].Err != nil || sources[0].Sub == nil || sources[0].Sub.Name != "home" {
+		t.Errorf("sources[0] = %+v, want home", sources[0])
+	}
+	if sources[1].Err == nil {
+		t.Error("sources[1].Err = nil, want 'all cannot be combined' error")
+	}
+}
+
+func TestResolveSources_EmptySubnameWithNoSourceDies(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	sources := ResolveSources(ResolveOpts{})
+	if len(sources) != 1 {
+		t.Fatalf("len(sources)=%d, want 1", len(sources))
+	}
+	if sources[0].Err == nil {
+		t.Error("sources[0].Err = nil, want 'must provide' error")
+	}
+}

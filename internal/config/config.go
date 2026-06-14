@@ -154,63 +154,140 @@ type ResolveOpts struct {
 	Writer        io.Writer // for the -url+subname conflict warning; nil = silent
 }
 
-// ResolveResult is the output of ResolveSource. Source is the URL to fetch
-// (when IsFile is false) or the path to read (when IsFile is true). Sub is
-// non-nil only when -subname was used, so callers can surface which
-// subscription the run came from. Filter/ExcludeFilter/Type are the
-// effective values: CLI override when non-empty, otherwise the sub's value.
+// ResolveResult is the output of ResolveSource / ResolveSources. Source
+// is the URL to fetch (when IsFile is false) or the path to read (when
+// IsFile is true). Sub is non-nil only when -subname was used, so
+// callers can surface which subscription the run came from. Name is
+// the human-readable label for this source — for subname-based
+// resolutions it's the sub's name (or the requested name when not
+// found); for URL/file it's empty and callers fall back to
+// "subscription" / "file". Filter / ExcludeFilter / Type are the
+// effective values: CLI override when non-empty, otherwise the sub's
+// value. Err is set when the source could not be resolved (fetch /
+// parse / not-found) — populated for per-element failures in batch
+// mode and as a top-level error in the single-source path.
 type ResolveResult struct {
 	Source        string
 	IsFile        bool
+	Name          string
 	Sub           *Subscription
 	Filter        string
 	ExcludeFilter string
 	Type          string
+	Err           error
 }
 
-// ResolveSource applies the "first-match wins" precedence: -url beats
-// -subname beats -file. When both -url and -subname are set, -url wins and
-// a warning is written to opts.Writer (no exit). If none of the three is
-// set, returns a "must provide" error.
-func ResolveSource(opts ResolveOpts) (ResolveResult, error) {
+// ResolveSources returns one ResolveResult per requested source, in
+// selection order. -url wins (single entry). -file wins (single entry).
+// -subname == "all" returns every config sub in file order. -subname
+// containing "," returns one entry per comma-separated name in user
+// order. -subname with a single name wraps as a 1-element list. None of
+// the three returns a single-element list with Err set. Mixed form
+// ("home,all") is NOT validated here — main.go rejects it before calling
+// (R4) so the user gets a clear "all" vs "," error at the CLI layer.
+func ResolveSources(opts ResolveOpts) []ResolveResult {
 	if opts.URL != "" {
 		if opts.Subname != "" && opts.Writer != nil {
 			fmt.Fprintf(opts.Writer, "warning: -url takes precedence over -subname %q, ignoring -subname\n", opts.Subname)
 		}
-		return ResolveResult{
+		return []ResolveResult{{
 			Source:        opts.URL,
 			Filter:        opts.Filter,
 			ExcludeFilter: opts.ExcludeFilter,
 			Type:          opts.Type,
-		}, nil
+		}}
 	}
 	if opts.Subname != "" {
 		cfg, err := Load()
 		if err != nil {
-			return ResolveResult{}, err
+			return []ResolveResult{{Err: err}}
 		}
-		sub, ok := cfg.Find(opts.Subname)
-		if !ok {
-			return ResolveResult{}, fmt.Errorf("subscription %q not found; available: %v", opts.Subname, cfg.Names())
-		}
-		return ResolveResult{
-			Source:        sub.URL,
-			Sub:           &sub,
-			Filter:        pickValue(opts.Filter, sub.Filter),
-			ExcludeFilter: pickValue(opts.ExcludeFilter, sub.ExcludeFilter),
-			Type:          pickValue(opts.Type, sub.Type),
-		}, nil
+		return resolveBySubname(cfg, opts)
 	}
 	if opts.FilePath != "" {
-		return ResolveResult{
+		return []ResolveResult{{
 			Source:        opts.FilePath,
 			IsFile:        true,
 			Filter:        opts.Filter,
 			ExcludeFilter: opts.ExcludeFilter,
 			Type:          opts.Type,
-		}, nil
+		}}
 	}
-	return ResolveResult{}, errors.New("must provide -url, -subname, or -file")
+	return []ResolveResult{{Err: errors.New("must provide -url, -subname, or -file")}}
+}
+
+func resolveBySubname(cfg File, opts ResolveOpts) []ResolveResult {
+	if opts.Subname == "all" {
+		if len(cfg.Subscriptions) == 0 {
+			return []ResolveResult{{Err: errors.New("config has no subscriptions; cannot run -subname all")}}
+		}
+		out := make([]ResolveResult, len(cfg.Subscriptions))
+		for i := range cfg.Subscriptions {
+			sub := cfg.Subscriptions[i]
+			out[i] = ResolveResult{
+				Source:        sub.URL,
+				Name:          sub.Name,
+				Sub:           &cfg.Subscriptions[i],
+				Filter:        pickValue(opts.Filter, sub.Filter),
+				ExcludeFilter: pickValue(opts.ExcludeFilter, sub.ExcludeFilter),
+				Type:          pickValue(opts.Type, sub.Type),
+			}
+		}
+		return out
+	}
+	if strings.Contains(opts.Subname, ",") {
+		parts := strings.Split(opts.Subname, ",")
+		out := make([]ResolveResult, len(parts))
+		for i, raw := range parts {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				out[i] = ResolveResult{Name: name, Err: errors.New("empty subscription name in comma-separated -subname")}
+				continue
+			}
+			if name == "all" {
+				out[i] = ResolveResult{Name: name, Err: errors.New("-subname all cannot be combined with other names; use either -subname all or -subname a,b,c")}
+				continue
+			}
+			sub, ok := cfg.Find(name)
+			if !ok {
+				out[i] = ResolveResult{Name: name, Err: fmt.Errorf("subscription %q not found; available: %v", name, cfg.Names())}
+				continue
+			}
+			out[i] = ResolveResult{
+				Source:        sub.URL,
+				Name:          sub.Name,
+				Sub:           &sub,
+				Filter:        pickValue(opts.Filter, sub.Filter),
+				ExcludeFilter: pickValue(opts.ExcludeFilter, sub.ExcludeFilter),
+				Type:          pickValue(opts.Type, sub.Type),
+			}
+		}
+		return out
+	}
+	sub, ok := cfg.Find(opts.Subname)
+	if !ok {
+		return []ResolveResult{{Name: opts.Subname, Err: fmt.Errorf("subscription %q not found; available: %v", opts.Subname, cfg.Names())}}
+	}
+	return []ResolveResult{{
+		Source:        sub.URL,
+		Name:          sub.Name,
+		Sub:           &sub,
+		Filter:        pickValue(opts.Filter, sub.Filter),
+		ExcludeFilter: pickValue(opts.ExcludeFilter, sub.ExcludeFilter),
+		Type:          pickValue(opts.Type, sub.Type),
+	}}
+}
+
+// ResolveSource is the single-source wrapper. It calls ResolveSources and
+// asserts the result is exactly one entry. Existing callers (main.go's
+// one-shot flow, watch mode, API) use this; batch mode uses
+// ResolveSources directly.
+func ResolveSource(opts ResolveOpts) (ResolveResult, error) {
+	sources := ResolveSources(opts)
+	if len(sources) != 1 {
+		return ResolveResult{}, fmt.Errorf("internal: ResolveSource got %d sources, use ResolveSources for batch", len(sources))
+	}
+	return sources[0], sources[0].Err
 }
 
 // pickValue returns the CLI value when set (non-empty), otherwise the

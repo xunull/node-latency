@@ -7,8 +7,12 @@
 //	  node-latency -file ./proxies.yaml
 //	  node-latency -url ... -api :8888          # also start HTTP API
 //	  node-latency -url ... -filter '香港|HK' -type ss,vmess
+//	  node-latency -subname all                  # batch: every config sub
+//	  node-latency -subname home,work,backup     # batch: subset
 //
-// All flags are optional except at least one of -url or -file.
+// All flags are optional except at least one of -url, -subname, or -file.
+// -subname "all" and comma-separated -subname trigger batch mode; -watch,
+// -api, and -output json are incompatible with batch (v1).
 package main
 
 import (
@@ -29,6 +33,8 @@ import (
 	"github.com/xunull/node-latency/internal/output"
 	"github.com/xunull/node-latency/internal/source"
 
+	"golang.org/x/sync/errgroup"
+
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -39,7 +45,8 @@ func main() {
 		subscription = flag.String("url", "", "subscription URL (base64 URI list or mihomo config)")
 		filePath     = flag.String("file", "", "local config file (YAML or JSON)")
 		testURL      = flag.String("test-url", defaultTestURL, "URL to HEAD through each proxy (comma-separated for multiple)")
-		concurrency  = flag.Int("concurrency", 50, "max parallel probes")
+		concurrency  = flag.Int("concurrency", 50, "max parallel probes per subscription")
+		batchConcurrency = flag.Int("batch-concurrency", 0, "global cap on in-flight probes across all subscriptions in batch mode (-subname all or comma-separated). 0 = use -concurrency. ignored in single-sub mode.")
 		timeout      = flag.Duration("timeout", 5*time.Second, "per-proxy dial+HEAD timeout")
 		filter       = flag.String("filter", "", "name regex: only test matching proxies")
 		exclude      = flag.String("exclude-filter", "", "name regex: skip matching proxies")
@@ -50,12 +57,20 @@ func main() {
 		unifiedDelay  = flag.Bool("unified-delay", true, "send a second HEAD and report warm latency, matching mihomo's unified-delay: true and what ClashX/Clash Verge display by default. Pass --unified-delay=false to get the cold-connection measurement instead (includes TCP+TLS+protocol handshake + first request).")
 		debugTiming   = flag.Bool("debug-timing", false, "include dial/first/second ms in the output (table adds 3 columns, JSON adds 3 fields)")
 		noColor       = flag.Bool("no-color", false, "suppress ANSI color codes in the table (useful when piping to files or non-TTY)")
-		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json and -api (D3).")
+		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json, -api, and batch mode (-subname all).")
 		watchHeartbeat = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
 		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
-		subname = flag.String("subname", "", "use a named subscription from ~/.config/node-latency/config.yaml (XDG-aware). If -url is also set, -url wins and a warning is printed. See `internal/config` for the schema.")
+		subname = flag.String("subname", "", "named subscription from ~/.config/node-latency/config.yaml. \"all\" or comma-separated (a,b,c) enables batch mode probing multiple subs in one run. If -url is also set, -url wins and a warning is printed.")
 	)
 	flag.Parse()
+
+	if *batchConcurrency < 0 {
+		die("-batch-concurrency must be >= 0 (0 = use -concurrency)")
+	}
+	effectiveBatch := *batchConcurrency
+	if effectiveBatch == 0 {
+		effectiveBatch = *concurrency
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -63,9 +78,23 @@ func main() {
 	runCtx, runCancel := context.WithTimeout(ctx, *maxWait)
 	defer runCancel()
 
-	// Resolve source: -url > -subname(config) > -file > error. Inside
-	// the config package so resolution is unit-tested (not process-spawned).
-	resolved, err := config.ResolveSource(config.ResolveOpts{
+	batchMode := isBatchSubname(*subname)
+	if batchMode {
+		if strings.Contains(*subname, ",") && strings.Contains(*subname, "all") {
+			die("-subname cannot mix 'all' with comma-separated names; use either -subname all or -subname a,b,c")
+		}
+		if *watch > 0 {
+			die("batch mode (-subname all / comma-separated) is incompatible with -watch (defer to v2)")
+		}
+		if *apiAddr != "" {
+			die("batch mode is incompatible with -api (defer to v2)")
+		}
+		if *format == "json" {
+			die("batch mode is incompatible with -output json (defer to v2)")
+		}
+	}
+
+	sources := config.ResolveSources(config.ResolveOpts{
 		URL:           *subscription,
 		Subname:       *subname,
 		FilePath:      *filePath,
@@ -74,112 +103,203 @@ func main() {
 		Type:          *types,
 		Writer:        os.Stderr,
 	})
-	if err != nil {
-		die("source: %v", err)
+
+	if len(sources) == 1 && sources[0].Err != nil {
+		die("source: %v", sources[0].Err)
 	}
 
-	// Load bytes
-	var (
-		buf      []byte
-		source_ string
-	)
-	if resolved.IsFile {
-		buf, err = source.LoadFile(resolved.Source)
-		source_ = "file"
+	if *apiAddr != "" {
+		startAPIServer(*apiAddr)
+	}
+
+	testURLs := strings.Split(*testURL, ",")
+	firstURL := strings.TrimSpace(testURLs[0])
+
+	if *watch > 0 {
+		runWatch(runCtx, sources[0], firstURL, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor, *watch, *watchHeartbeat, *watchDegradationThreshold)
+	} else if batchMode {
+		runBatch(runCtx, ctx, sources, firstURL, *concurrency, effectiveBatch, *timeout, *unifiedDelay, *debugTiming, *noColor)
 	} else {
-		buf, err = source.LoadHTTP(runCtx, resolved.Source)
-		source_ = "subscription"
-	}
-	if err != nil {
-		die("load: %v", err)
+		runOne(runCtx, sources[0], firstURL, *format, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor)
 	}
 
-	mappings, realFormat, err := source.ParseUniversal(buf)
-	if err != nil {
-		die("parse: %v", err)
+	if *apiAddr != "" {
+		fmt.Fprintln(os.Stderr, "API mode: waiting for Ctrl-C to stop")
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = apiSrv.Shutdown(shutdownCtx)
 	}
-	if realFormat != "" {
-		source_ = realFormat
-	}
+}
 
+// isBatchSubname reports whether -subname is in a batch form ("all" or
+// contains a comma). Single names like "home" return false.
+func isBatchSubname(s string) bool {
+	return s == "all" || strings.Contains(s, ",")
+}
+
+// loadedSource is the result of loading + parsing + building one
+// source's proxies. Err is non-nil when load / parse / build failed.
+type loadedSource struct {
+	Proxies []C.Proxy
+	Err     error
+}
+
+// loadSource does the fetch / parse / build pipeline for one source.
+// Shared between single-sub and batch paths to keep the error path
+// identical ("fatal: load: ...") regardless of mode.
+func loadSource(ctx context.Context, src config.ResolveResult) loadedSource {
+	var (
+		buf []byte
+		err error
+	)
+	if src.IsFile {
+		buf, err = source.LoadFile(src.Source)
+	} else {
+		buf, err = source.LoadHTTP(ctx, src.Source)
+	}
+	if err != nil {
+		return loadedSource{Err: fmt.Errorf("load: %w", err)}
+	}
+	mappings, _, err := source.ParseUniversal(buf)
+	if err != nil {
+		return loadedSource{Err: fmt.Errorf("parse: %w", err)}
+	}
 	proxiesAny, err := source.BuildProxies(mappings)
 	if err != nil {
-		die("build: %v", err)
+		return loadedSource{Err: fmt.Errorf("build: %w", err)}
 	}
 	proxies := make([]C.Proxy, 0, len(proxiesAny))
 	for _, p := range proxiesAny {
 		proxies = append(proxies, p.(C.Proxy))
 	}
+	return loadedSource{Proxies: proxies}
+}
 
-	// We support comma-separated test URLs by testing the first one (multi-URL
-	// support in the CLI is a v2; the runner already accepts a single URL).
-	testURLs := strings.Split(*testURL, ",")
-	firstURL := strings.TrimSpace(testURLs[0])
+func runOne(runCtx context.Context, src config.ResolveResult, testURL, format string, concurrency int, timeout time.Duration, unifiedDelay, debugTiming, noColor bool) {
+	sourceLabel := sourceLabelFor(src)
+	loaded := loadSource(runCtx, src)
+	if loaded.Err != nil {
+		die("%v", loaded.Err)
+	}
+	proxies := loaded.Proxies
 
-	// Build filter using values resolved by config.ResolveSource: CLI flag
-	// wins when set, otherwise the subscription's value applies.
-	flt, err := latency.CompileFilter(resolved.Filter, resolved.ExcludeFilter, resolved.Type)
+	flt, err := latency.CompileFilter(src.Filter, src.ExcludeFilter, src.Type)
 	if err != nil {
 		die("filter: %v", err)
 	}
 
-	cfg := latency.DefaultConfig(firstURL)
-	cfg.Concurrency = *concurrency
-	cfg.Timeout = *timeout
+	cfg := latency.DefaultConfig(testURL)
+	cfg.Concurrency = concurrency
+	cfg.Timeout = timeout
 	cfg.Filter = flt
-	cfg.UnifiedDelay = *unifiedDelay
-	cfg.DebugTiming = *debugTiming
-	_ = cfg
-
-	// If -api is set, start the API server in parallel; do not block on it.
-	if *apiAddr != "" {
-		startAPIServer(*apiAddr)
-	}
-
-	if *watch > 0 {
-		if *format == "json" {
-			die("watch mode is incompatible with -output json; use cron + curl for JSON")
-		}
-		if *apiAddr != "" {
-			die("watch mode is incompatible with -api; use cron + curl for HTTP")
-		}
-		err := latency.Watch(runCtx, latency.WatchOptions{
-			Config:         cfg,
-			Proxies:        proxies,
-			Interval:       *watch,
-			DegradationPct: *watchDegradationThreshold,
-			HeartbeatTicks: *watchHeartbeat,
-			Writer:         os.Stdout,
-			ErrWriter:      os.Stderr,
-			OnFirstTick: func(results []latency.RunResult) {
-				if err := emit("table", source_, results, *debugTiming, *noColor); err != nil {
-					die("emit: %v", err)
-				}
-			},
-		})
-		if err != nil {
-			die("watch: %v", err)
-		}
-		return
-	}
+	cfg.UnifiedDelay = unifiedDelay
+	cfg.DebugTiming = debugTiming
 
 	results := latency.RunAll(runCtx, proxies, cfg)
+	if err := emit(format, sourceLabel, results, debugTiming, noColor); err != nil {
+		die("emit: %v", err)
+	}
+}
 
-	if err := emit(*format, source_, results, *debugTiming, *noColor); err != nil {
+func runWatch(runCtx context.Context, src config.ResolveResult, testURL string, concurrency int, timeout time.Duration, unifiedDelay, debugTiming, noColor bool, watch time.Duration, heartbeat, degradationPct int) {
+	sourceLabel := sourceLabelFor(src)
+	loaded := loadSource(runCtx, src)
+	if loaded.Err != nil {
+		die("%v", loaded.Err)
+	}
+	proxies := loaded.Proxies
+
+	flt, err := latency.CompileFilter(src.Filter, src.ExcludeFilter, src.Type)
+	if err != nil {
+		die("filter: %v", err)
+	}
+
+	cfg := latency.DefaultConfig(testURL)
+	cfg.Concurrency = concurrency
+	cfg.Timeout = timeout
+	cfg.Filter = flt
+	cfg.UnifiedDelay = unifiedDelay
+	cfg.DebugTiming = debugTiming
+
+	err = latency.Watch(runCtx, latency.WatchOptions{
+		Config:         cfg,
+		Proxies:        proxies,
+		Interval:       watch,
+		DegradationPct: degradationPct,
+		HeartbeatTicks: heartbeat,
+		Writer:         os.Stdout,
+		ErrWriter:      os.Stderr,
+		OnFirstTick: func(results []latency.RunResult) {
+			if e := emit("table", sourceLabel, results, debugTiming, noColor); e != nil {
+				die("emit: %v", e)
+			}
+		},
+	})
+	if err != nil {
+		die("watch: %v", err)
+	}
+}
+
+func runBatch(runCtx, ctx context.Context, sources []config.ResolveResult, testURL string, concurrency, batchConcurrency int, timeout time.Duration, unifiedDelay, debugTiming, noColor bool) {
+	loaded := make([]loadedSource, len(sources))
+	g, _ := errgroup.WithContext(runCtx)
+	for i, src := range sources {
+		i, src := i, src
+		g.Go(func() error {
+			loaded[i] = loadSource(runCtx, src)
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	batchSources := make([]latency.BatchSource, len(sources))
+	for i, src := range sources {
+		name := sourceLabelFor(src)
+		if loaded[i].Err != nil {
+			batchSources[i] = latency.BatchSource{Name: name, Err: loaded[i].Err}
+			continue
+		}
+		flt, err := latency.CompileFilter(src.Filter, src.ExcludeFilter, src.Type)
+		if err != nil {
+			batchSources[i] = latency.BatchSource{Name: name, Err: fmt.Errorf("filter: %w", err)}
+			continue
+		}
+		batchSources[i] = latency.BatchSource{
+			Name:    name,
+			Proxies: flt.Apply(loaded[i].Proxies),
+		}
+	}
+
+	cfg := latency.DefaultConfig(testURL)
+	cfg.Concurrency = concurrency
+	cfg.Timeout = timeout
+	cfg.UnifiedDelay = unifiedDelay
+	cfg.DebugTiming = debugTiming
+
+	results := latency.RunBatch(runCtx, batchSources, latency.BatchOptions{
+		PerSub:           cfg,
+		BatchConcurrency: batchConcurrency,
+	})
+
+	if err := output.RenderBatch(os.Stdout, results, debugTiming, noColor); err != nil {
 		die("emit: %v", err)
 	}
 
-	// If API mode is enabled, keep the process alive serving requests.
-	// Otherwise the API server goroutine would die with the main process
-	// before any request lands.
-	if *apiAddr != "" {
-		fmt.Fprintln(os.Stderr, "API mode: waiting for Ctrl-C to stop")
-		<-ctx.Done()
-		// Give the API server a graceful shutdown window.
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = apiSrv.Shutdown(shutdownCtx)
+	if ctx.Err() != nil {
+		fmt.Fprintln(os.Stderr, "✗ interrupted")
+		os.Exit(130)
 	}
+}
+
+func sourceLabelFor(src config.ResolveResult) string {
+	if src.Name != "" {
+		return src.Name
+	}
+	if src.IsFile {
+		return "file"
+	}
+	return "subscription"
 }
 
 var apiSrv *http.Server

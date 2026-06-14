@@ -25,6 +25,9 @@ go test ./...                        # fast — tests use a fakeProxy, no real d
 ./node-latency -url ... -api :8888    # also start HTTP API (Ctrl-C to stop)
 ./node-latency -url ... -watch 30s    # long-running monitor, prints only diffs (Ctrl-C to stop)
 ./node-latency -subname home    # use a named subscription from ~/.config/node-latency/config.yaml
+./node-latency -subname all     # batch: every sub in config (one section per sub)
+./node-latency -subname home,work,backup  # batch: subset
+./node-latency -subname all -batch-concurrency 100  # global cap on in-flight probes
 ./node-latency -url ... -watch 30s -watch-heartbeat 5    # monitor + 5-tick heartbeat
 ```
 
@@ -33,15 +36,18 @@ Default test URL is `https://www.gstatic.com/generate_204`. Per-proxy timeout 5s
 ## Architecture (one screen)
 
 ```
-main.go                                 CLI entry, flag.Parse, signal handling, table/JSON emit
+main.go                                 CLI entry, flag.Parse, signal handling, batch/watch/single dispatch
 internal/source/source.go               HTTP/file loaders, SniffFormat, BuildProxies
 internal/convert/{base64,converter,util,v}.go
                                         VENDORED from mihomo common/convert (mihomo/log → stdlib log)
 internal/latency/urltest.go             VENDORED mihomo adapter URLTest, stripped of (*Proxy) state
-internal/latency/runner.go              errgroup.SetLimit(N) concurrent probe, sorted output
+internal/latency/runner.go              RunOne (single-proxy) + RunAll (errgroup.SetLimit(N) wrapper, sorted output)
+internal/latency/batch.go               OPT-IN (-subname all or comma-separated): RunBatch with FIFO global semaphore
 internal/latency/filter.go              name regex + type allowlist (short-name aliases: ss/hy2/wg/...)
 internal/latency/watch.go               OPT-IN (-watch flag): ticker loop, diff events, 1s clean shutdown
-internal/config/config.go               OPT-IN (-subname flag): XDG-aware config file load + first-match resolution (-url > -subname > -file)
+internal/config/config.go               OPT-IN (-subname flag): XDG-aware config file load + first-match resolution (-url > -subname > -file); ResolveSources for batch
+internal/output/table.go                hand-rolled renderer with uniseg CJK column sizing
+internal/output/batch.go                RenderBatch: per-sub section + summary + table; failed-sub placeholder + 0-probes case
 internal/api/server.go                  net/http: POST /test, GET /health (no state)
 ```
 
@@ -51,7 +57,8 @@ internal/api/server.go                  net/http: POST /test, GET /health (no st
 
 1. **Default `--unified-delay=true` (2-HEAD warm latency).** This matches what ClashX / Clash Verge / metacubexd display by default. Cold-connection latency is 5–10× higher than what users actually experience when their proxy is already connected. Use `--unified-delay=false` (or `"unifiedDelay": false` in the API) to recover the legacy single-HEAD measurement. The API uses `*bool` for this field so `null` ≠ `false`.
 2. **No subsystem init.** The whole point of the project is to skip mihomo's main loop (DNS, TUN, inbound listeners, geodata, rules). Do not add `import` lines that pull in `mihomo/hub`, `mihomo/tunnel`, `mihomo/dns`, or `mihomo/component/geodata` — that defeats the design.
-3. **Watch mode is CLI-only.** `-watch` is incompatible with `-output json` and `-api`. If you want JSON continuously, wrap the one-shot mode in cron + `>> log.jsonl`. The watch loop reuses `internal/latency.RunAll`; it does not know about `output.RenderTable` (avoids an import cycle). The first-tick render is delegated to `main.go` via `WatchOptions.OnFirstTick`.
+3. **Watch mode is CLI-only.** `-watch` is incompatible with `-output json`, `-api`, and batch mode (`-subname all` / comma-separated). If you want JSON continuously, wrap the one-shot mode in cron + `>> log.jsonl`. The watch loop reuses `internal/latency.RunAll`; it does not know about `output.RenderTable` (avoids an import cycle). The first-tick render is delegated to `main.go` via `WatchOptions.OnFirstTick`.
+4. **Batch mode concurrency is FIFO.** `-batch-concurrency` is a global cap; the semaphore is FIFO, so a sub with many proxies can monopolize it. With 2-3 subs the user doesn't notice; if a real workload has 10+ subs we'd want per-sub min quotas, but that's a v2. The semaphore is intentionally simple (a buffered channel, not a weighted fair queue) to keep the implementation under 100 LoC.
 
 ## Vendored mihomo files (modify with care)
 
@@ -77,6 +84,9 @@ Hard cap on a single `/test` call is `DefaultMaxWaitSeconds = 180` (override per
 - `internal/latency/urltest_test.go` uses a `fakeProxy` (defined in-file) whose `DialContext` deliberately fails. Tests verify Options/Result plumbing, not real dial behavior. Pattern: pass the fake to `URLTest` and assert which fields are populated.
 - `internal/convert/converter_test.go` round-trips ss:// and vmess:// URIs through `ConvertsV2Ray`.
 - `internal/latency/watch_diff_test.go`, `watch_state_test.go`, `watch_loop_test.go`, `watch_integration_test.go` test the watch loop with the same `fakeProxy`. **Test timing gotcha**: `fakeProxy.DialContext` does `time.Sleep(10ms)` then returns error. Watch tests use `Interval=20ms` (2× probe latency) for stable headroom — interval=5ms trips fail-fast on scheduler variance.
+- `internal/latency/batch_test.go` covers `RunBatch` (9 tests) + the post-extraction `RunOne` (1 test). Uses a `fakeProxyBatch` wrapper that increments a shared atomic counter on Dial so the FIFO-semaphore test can assert peak in-flight ≤ `BatchConcurrency`.
+- `internal/output/batch_test.go` covers `RenderBatch` + `summaryLine` (4 tests). The 0-probes special case (R7) is tested explicitly.
+- `main_test.go` smoke-tests the binary for batch flag interactions (help text, -output json / -watch / -api rejection, mixed-form rejection, three-section render, comma-list with unknown). Heavy tests live in `internal/config/config_test.go` against the pure functions.
 - No integration tests, no fuzz tests, no benchmarks. The runner and API handler are not unit-tested — they require either real proxies or extensive mocking.
 - Subscription fetch uses `source.HTTPClient` (a package-level `*http.Client`); tests can swap it.
 

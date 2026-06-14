@@ -71,9 +71,41 @@ func DefaultConfig(testURL string) Config {
 	}
 }
 
+// RunOne probes one proxy. cfg.Timeout is enforced on top of ctx.
+func RunOne(ctx context.Context, p C.Proxy, cfg Config) RunResult {
+	rctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	t0 := time.Now()
+	res, _ := URLTest(rctx, p, cfg.TestURL, Options{
+		UnifiedDelay: cfg.UnifiedDelay,
+		DebugTiming:  cfg.DebugTiming,
+	})
+	t1 := time.Since(t0)
+
+	rr := RunResult{
+		Name:      p.Name(),
+		Type:      p.Type().String(),
+		Delay:     res.DelayMs,
+		Alive:     res.Error == nil,
+		ErrorCode: res.Code,
+		RawError:  res.RawError,
+		TestURL:   cfg.TestURL,
+		Duration:  t1.Milliseconds(),
+	}
+	if res.Error != nil {
+		rr.Error = res.Error.Error()
+	}
+	if cfg.DebugTiming {
+		rr.DialMs = res.DialMs
+		rr.FirstReqMs = res.FirstReqMs
+		rr.SecondReqMs = res.SecondReqMs
+	}
+	return rr
+}
+
 // RunAll measures latency for every proxy that passes the filter.
 // The returned slice is sorted by delay ascending; dead proxies go to the end
-// (delay == 0).
+// (delay == 0). Thin wrapper around RunOne + errgroup.SetLimit.
 func RunAll(ctx context.Context, proxies []C.Proxy, cfg Config) []RunResult {
 	filtered := cfg.Filter.Apply(proxies)
 	results := make([]RunResult, len(filtered))
@@ -86,39 +118,10 @@ func RunAll(ctx context.Context, proxies []C.Proxy, cfg Config) []RunResult {
 	eg.SetLimit(cfg.Concurrency)
 
 	var mu sync.Mutex
-	opts := Options{
-		UnifiedDelay: cfg.UnifiedDelay,
-		DebugTiming:  cfg.DebugTiming,
-	}
-
 	for i, p := range filtered {
 		i, p := i, p
 		eg.Go(func() error {
-			rctx, cancel := context.WithTimeout(gctx, cfg.Timeout)
-			defer cancel()
-			t0 := time.Now()
-			res, _ := URLTest(rctx, p, cfg.TestURL, opts)
-			t1 := time.Since(t0)
-
-			rr := RunResult{
-				Name:      p.Name(),
-				Type:      p.Type().String(),
-				Delay:     res.DelayMs,
-				Alive:     res.Error == nil,
-				ErrorCode: res.Code,
-				RawError:  res.RawError,
-				TestURL:   cfg.TestURL,
-				Duration:  t1.Milliseconds(),
-			}
-			if res.Error != nil {
-				rr.Error = res.Error.Error()
-			}
-			if cfg.DebugTiming {
-				rr.DialMs = res.DialMs
-				rr.FirstReqMs = res.FirstReqMs
-				rr.SecondReqMs = res.SecondReqMs
-			}
-
+			rr := RunOne(gctx, p, cfg)
 			mu.Lock()
 			results[i] = rr
 			mu.Unlock()
