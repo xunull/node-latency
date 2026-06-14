@@ -26,6 +26,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/xunull/node-latency/internal/notify"
+
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -59,6 +61,11 @@ type WatchOptions struct {
 	Interval       time.Duration
 	DegradationPct int
 	HeartbeatTicks int
+
+	// DesktopNotify: when true, fire OS-level notifications on
+	// died/recovered/degraded. Heartbeats are silent. Cooldown is
+	// 5 min per name and lives in the notify package.
+	DesktopNotify bool
 
 	Writer      io.Writer
 	ErrWriter   io.Writer
@@ -208,6 +215,9 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 		} else {
 			events := diffEvents(prev.rows, results, opts.DegradationPct)
 			emitEvents(w, events)
+			if opts.DesktopNotify {
+				notifyEvents(events, ew)
+			}
 			prev.eventsEmitted += len(events)
 			if len(events) > 0 {
 				// R2: reset on event, not on every tick.
@@ -284,6 +294,35 @@ func diffEvents(prev map[string]RunResult, cur []RunResult, thresholdPct int) []
 func emitEvents(w io.Writer, events []WatchEvent) {
 	for _, ev := range events {
 		fmt.Fprintln(w, ev.String())
+	}
+}
+
+// notifyEvents dispatches a notification per state-change event. Called
+// only when opts.DesktopNotify is true. Failure to dispatch is logged
+// to errWriter but does not affect the watch loop. Heartbeat events
+// are filtered out (D1).
+func notifyEvents(events []WatchEvent, errWriter io.Writer) {
+	for _, ev := range events {
+		switch e := ev.(type) {
+		case eventDied:
+			if err := notify.Notify(e.Name,
+				fmt.Sprintf("node-latency: %s died", e.Name),
+				fmt.Sprintf("%s\nlast delay: -", e.Err)); err != nil {
+				fmt.Fprintf(errWriter, "notify: %v\n", err)
+			}
+		case eventRecovered:
+			if err := notify.Notify(e.Name,
+				fmt.Sprintf("node-latency: %s recovered", e.Name),
+				""); err != nil {
+				fmt.Fprintf(errWriter, "notify: %v\n", err)
+			}
+		case eventDegraded:
+			if err := notify.Notify(e.Name,
+				fmt.Sprintf("node-latency: %s degraded", e.Name),
+				fmt.Sprintf("%dms → %dms (+%d%%)", e.Old, e.New, e.Pct)); err != nil {
+				fmt.Fprintf(errWriter, "notify: %v\n", err)
+			}
+		}
 	}
 }
 

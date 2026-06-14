@@ -106,6 +106,27 @@ Sample steady-state output:
 - A `— summary —` line is printed on clean shutdown (Ctrl-C or `SIGTERM`).
   Watch exits within 1s of the signal.
 
+### Desktop notifications
+
+Pair `-desktop-notify` with `-watch` to fire a native OS notification
+when a state change happens (alive → dead, dead → alive, latency drift
+> threshold). Heartbeat ticks are silent. The same proxy won't be
+re-notified within 5 minutes (cooldown).
+
+```bash
+./node-latency -subname home -watch 1m -desktop-notify
+```
+
+Supported platforms:
+- **macOS** — `osascript` (AppleScript `display notification`).
+- **Linux** — `notify-send` (libnotify). If not installed, the
+  notification text falls back to stderr with a `[notify]` prefix.
+- **Windows 10+** — `msg.exe`.
+
+Notifications are opt-in (default off) because surprise desktop
+pings are rude. The flag has no effect on single-shot, batch, or
+API mode — only `-watch` triggers them.
+
 ## CLI flags
 
 | Flag | Default | Meaning |
@@ -128,6 +149,7 @@ Sample steady-state output:
 | `-watch` | `0` | If > 0, re-run probe every interval and print only state changes. Examples: `-watch 30s`, `-watch 5m`. Incompatible with batch mode and `-output json` / `-api`. |
 | `-watch-heartbeat` | `0` | If > 0, print a heartbeat line every N ticks of quiet (alive/total + ticks since last change). `0` (default) = never. |
 | `-watch-degradation-threshold` | `30` | Report a "degraded" event when latency drifts up by more than N% of the previous value. |
+| `-desktop-notify` | `false` | If set, watch mode fires native OS notifications (macOS / Linux / Windows) on state change. 5-minute per-node cooldown. Requires `-watch`. |
 
 ## Configuration file
 
@@ -281,11 +303,15 @@ internal/
   latency/batch.go              RunBatch: probe N sources in parallel with a FIFO global
                                 semaphore; per-source errors are skipped, not fatal
   latency/filter.go             name regex + type allowlist (with short-name aliases)
-  latency/watch.go              OPT-IN (-watch flag): ticker loop, diff events, 1s clean
-                                shutdown
+   latency/watch.go              OPT-IN (-watch flag): ticker loop, diff events, 1s clean
+                                 shutdown
   output/table.go               hand-rolled renderer with uniseg-aware CJK column sizing
   output/batch.go               RenderBatch: per-sub section header + summary + table;
-                                failed-sub placeholder + 0-probes special case
+                                 failed-sub placeholder + 0-probes special case
+  notify/notify.go               OPT-IN (-desktop-notify): cross-platform desktop
+                                 notifications on watch state change (macOS osascript /
+                                 Linux notify-send / Windows msg). 5-min per-name
+                                 cooldown.
   api/server.go                 net/http server, /test + /health
 
 mihomo remote import:

@@ -60,6 +60,7 @@ func main() {
 		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json, -api, and batch mode (-subname all).")
 		watchHeartbeat = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
 		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
+		desktopNotify = flag.Bool("desktop-notify", false, "if set, watch mode sends native OS desktop notifications (macOS / Linux / Windows) on state change. opt-in: surprise desktop pings are rude. 5-minute per-node cooldown. requires -watch.")
 		subname = flag.String("subname", "", "named subscription from ~/.config/node-latency/config.yaml. \"all\" or comma-separated (a,b,c) enables batch mode probing multiple subs in one run. If -url is also set, -url wins and a warning is printed.")
 	)
 	flag.Parse()
@@ -116,11 +117,19 @@ func main() {
 	firstURL := strings.TrimSpace(testURLs[0])
 
 	if *watch > 0 {
-		runWatch(runCtx, sources[0], firstURL, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor, *watch, *watchHeartbeat, *watchDegradationThreshold)
-	} else if batchMode {
-		runBatch(runCtx, ctx, sources, firstURL, *concurrency, effectiveBatch, *timeout, *unifiedDelay, *debugTiming, *noColor)
+		if *apiAddr != "" {
+			die("watch mode is incompatible with -api (defer to v2)")
+		}
+		runWatch(runCtx, sources[0], firstURL, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor, *watch, *watchHeartbeat, *watchDegradationThreshold, *desktopNotify)
 	} else {
-		runOne(runCtx, sources[0], firstURL, *format, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor)
+		if *desktopNotify {
+			die("-desktop-notify requires -watch (no probe loop in single-shot mode)")
+		}
+		if batchMode {
+			runBatch(runCtx, ctx, sources, firstURL, *concurrency, effectiveBatch, *timeout, *unifiedDelay, *debugTiming, *noColor)
+		} else {
+			runOne(runCtx, sources[0], firstURL, *format, *concurrency, *timeout, *unifiedDelay, *debugTiming, *noColor)
+		}
 	}
 
 	if *apiAddr != "" {
@@ -202,7 +211,7 @@ func runOne(runCtx context.Context, src config.ResolveResult, testURL, format st
 	}
 }
 
-func runWatch(runCtx context.Context, src config.ResolveResult, testURL string, concurrency int, timeout time.Duration, unifiedDelay, debugTiming, noColor bool, watch time.Duration, heartbeat, degradationPct int) {
+func runWatch(runCtx context.Context, src config.ResolveResult, testURL string, concurrency int, timeout time.Duration, unifiedDelay, debugTiming, noColor bool, watch time.Duration, heartbeat, degradationPct int, desktopNotify bool) {
 	sourceLabel := sourceLabelFor(src)
 	loaded := loadSource(runCtx, src)
 	if loaded.Err != nil {
@@ -228,6 +237,7 @@ func runWatch(runCtx context.Context, src config.ResolveResult, testURL string, 
 		Interval:       watch,
 		DegradationPct: degradationPct,
 		HeartbeatTicks: heartbeat,
+		DesktopNotify:  desktopNotify,
 		Writer:         os.Stdout,
 		ErrWriter:      os.Stderr,
 		OnFirstTick: func(results []latency.RunResult) {

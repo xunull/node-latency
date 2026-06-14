@@ -84,6 +84,21 @@ go build -o node-latency .
 - "变化"的定义:存活 → 死亡,死亡 → 存活,或延迟**上升**超过阈值(默认 30%,可调)。延迟变快是静默的 —— "degraded" 按定义就是变慢;独立的 "improved" 事件可能后续版本提供。
 - 干净退出时(Ctrl-C 或 `SIGTERM`)打印一条 `— summary —` 行。Watch 在收到信号后 1 秒内退出。
 
+### 桌面通知
+
+`-desktop-notify` 与 `-watch` 配对使用,在状态变化时触发原生 OS 通知(存活 → 死亡,死亡 → 存活,延迟漂移 > 阈值)。心跳 tick 静默。同一个代理 5 分钟内不重复通知(冷却)。
+
+```bash
+./node-latency -subname home -watch 1m -desktop-notify
+```
+
+支持平台:
+- **macOS** — `osascript` (AppleScript `display notification`)。
+- **Linux** — `notify-send` (libnotify)。未安装时回退到 stderr,前缀 `[notify]`。
+- **Windows 10+** — `msg.exe`。
+
+通知默认关闭(怕突然弹窗扰人),需显式 `-desktop-notify`。该 flag 在单次探测、批量、API 模式下无效 —— 仅 `-watch` 触发。
+
 ## CLI 参数
 
 | 参数 | 默认值 | 说明 |
@@ -106,6 +121,7 @@ go build -o node-latency .
 | `-watch` | `0` | 若 > 0,按该间隔重复探测,只打印状态变化。例:`-watch 30s`、`-watch 5m`。与批量模式、`-output json`、`-api` 不兼容 |
 | `-watch-heartbeat` | `0` | 若 > 0,每 N 个静默 tick 打一次心跳(存活/总数 + 距上次变化的 tick 数)。`0`(默认)= 从不 |
 | `-watch-degradation-threshold` | `30` | 延迟相对上次值上涨超过 N% 时报 "degraded" 事件 |
+| `-desktop-notify` | `false` | 开启后,watch 模式在状态变化时触发原生 OS 通知(macOS / Linux / Windows)。每节点 5 分钟冷却。须 `-watch` |
 
 ## 配置文件
 
@@ -260,7 +276,10 @@ internal/
   latency/watch.go              OPT-IN(-watch):ticker 循环、diff 事件、1s 干净退出
   output/table.go               手写渲染器,uniseg 感知的 CJK 列宽
   output/batch.go               RenderBatch:per-sub section 标题 + 摘要 + 表;
-                                失败 sub 占位 + 0 探测特殊处理
+                                 失败 sub 占位 + 0 探测特殊处理
+  notify/notify.go               OPT-IN(-desktop-notify):跨平台桌面通知,
+                                 watch 状态变化时触发(macOS osascript /
+                                 Linux notify-send / Windows msg)。 每节点 5 分钟冷却。
   api/server.go                 net/http 服务,/test + /health
 
 mihomo 远程 import:
