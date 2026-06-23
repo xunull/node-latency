@@ -243,6 +243,40 @@ for s in home work backup; do
 done
 ```
 
+## Clash Verge current node
+
+Query the node Clash Verge is currently using (via its embedded mihomo API) and print it:
+
+```bash
+node-latency -clash-current
+# 🇺🇸美国HY2-03|1.0X
+
+node-latency -clash-current -output json
+# {"node":"🇺🇸美国HY2-03|1.0X","source":"connections"}
+```
+
+How it resolves the "current" node:
+
+1. **Live traffic first** — reads `/connections` and returns the proxy node carrying the most active connections (skipping `DIRECT`/`REJECT`).
+2. **Idle fallback** — with no active proxied connections, resolves a selector group's current pick down to a leaf node. The group defaults to `GLOBAL`; in rule mode `GLOBAL` is usually `DIRECT`, so pass your main selector group:
+
+```bash
+node-latency -clash-current -clash-group '🚀 节点选择'
+```
+
+Connection: prefers Clash Verge's unix socket on macOS/Linux (`/tmp/verge/verge-mihomo.sock`, no secret needed), falling back to the TCP external-controller (`http://127.0.0.1:9090`, needs the "External Controller" switch enabled + a secret). Override with env `CLASH_SOCK` / `CLASH_API` / `CLASH_SECRET`, or `-clash-secret`.
+
+> The socket path is an undocumented Clash Verge implementation detail and may change across versions; the TCP fallback is the stable path.
+
+Also importable as a library:
+
+```go
+import "github.com/xunull/node-latency/clashapi"
+
+c, _ := clashapi.NewClient(clashapi.Options{})
+res, err := c.CurrentNode(ctx, "GLOBAL") // res.Node, res.Source
+```
+
 ## Use as a library
 
 Other Go projects can import the measurement pipeline directly via the
