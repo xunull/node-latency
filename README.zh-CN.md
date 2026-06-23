@@ -215,6 +215,40 @@ for s in home work backup; do
 done
 ```
 
+## Clash Verge 当前节点
+
+查询 Clash Verge 此刻正在使用的节点(通过它内嵌的 mihomo API)并打印:
+
+```bash
+node-latency -clash-current
+# 🇺🇸美国HY2-03|1.0X
+
+node-latency -clash-current -output json
+# {"node":"🇺🇸美国HY2-03|1.0X","source":"connections"}
+```
+
+「当前节点」怎么判定:
+
+1. **优先看实际流量** —— 读 `/connections`,返回承载最多活跃连接的代理节点(跳过 `DIRECT`/`REJECT`)。
+2. **空闲回退** —— 没有活跃代理连接时,把某个选择器组的当前选择递归解析到叶子节点。组默认 `GLOBAL`;规则模式下 `GLOBAL` 通常是 `DIRECT`,所以请传你的主选择器组:
+
+```bash
+node-latency -clash-current -clash-group '🚀 节点选择'
+```
+
+连接方式:macOS/Linux 优先用 Clash Verge 的 unix socket(`/tmp/verge/verge-mihomo.sock`,无需 secret),失败回退到 TCP external-controller(`http://127.0.0.1:9090`,需在 GUI 开启「External Controller」开关 + secret)。可用环境变量 `CLASH_SOCK` / `CLASH_API` / `CLASH_SECRET` 或 `-clash-secret` 覆盖。
+
+> socket 路径是 Clash Verge 未公开的实现细节,可能随版本变化;TCP 回退才是稳定路径。
+
+也可作为库引用:
+
+```go
+import "github.com/xunull/node-latency/clashapi"
+
+c, _ := clashapi.NewClient(clashapi.Options{})
+res, err := c.CurrentNode(ctx, "GLOBAL") // res.Node, res.Source
+```
+
 ## 作为库使用
 
 其他 Go 项目可以直接通过 `nodelatency` 包复用测速链路——给一个订阅链接,拿到延迟结果。
