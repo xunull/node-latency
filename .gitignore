@@ -34,3 +34,4 @@ go.work.sum
 .opencode/
 node-latency
 local-docs/
+CLAUDE.md
