@@ -215,6 +215,42 @@ for s in home work backup; do
 done
 ```
 
+## 作为库使用
+
+其他 Go 项目可以直接通过 `nodelatency` 包复用测速链路——给一个订阅链接,拿到延迟结果。
+`internal/*` 仍保持私有,这个包是唯一对外公开的面。
+
+```go
+import (
+	"context"
+
+	"github.com/xunull/node-latency/nodelatency"
+)
+
+results, err := nodelatency.Measure(ctx, "https://airport.example.com/sub", nodelatency.Options{
+	// 所有字段都可选。零值 = DefaultTestURL、并发 50、
+	// 5s 超时、warm unified-delay 延迟。
+	Filter: "香港|HK",
+	Types:  "ss,vmess",
+})
+if err != nil {
+	// ...
+}
+for _, r := range results {
+	// r.Name、r.Type、r.Delay(ms)、r.Alive、r.Error、r.ErrorCode ...
+}
+```
+
+- `Measure(ctx, url, opts)` 先 HTTP 拉取订阅,再探测。
+- `MeasureBytes(ctx, buf, opts)` 跳过拉取——直接传你已有的订阅/配置字节
+  (base64 URI 列表、YAML 或 JSON)。
+- `Options.UnifiedDelay` 是 `*bool`:`nil` 保留默认(`true`,warm 延迟);
+  传一个值为 `false` 的 `*bool` 则得到冷连接测量。
+- 取消和整体超时由你通过 `ctx` 控制。
+
+> **许可证提示:** 引用 `nodelatency` 会传递性地引入 mihomo 的协议代码,因此继承
+> **GPL-3.0**。任何引用它的项目都必须兼容 GPL-3.0。
+
 ## HTTP API
 
 传入 `-api :PORT` 后,二进制常驻并提供:

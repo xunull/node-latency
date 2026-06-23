@@ -243,6 +243,44 @@ for s in home work backup; do
 done
 ```
 
+## Use as a library
+
+Other Go projects can import the measurement pipeline directly via the
+`nodelatency` package — given a subscription URL, get latency results. The
+`internal/*` packages stay private; this is the only public surface.
+
+```go
+import (
+	"context"
+
+	"github.com/xunull/node-latency/nodelatency"
+)
+
+results, err := nodelatency.Measure(ctx, "https://airport.example.com/sub", nodelatency.Options{
+	// All fields optional. Zero value = DefaultTestURL, concurrency 50,
+	// 5s timeout, warm unified-delay latency.
+	Filter: "香港|HK",
+	Types:  "ss,vmess",
+})
+if err != nil {
+	// ...
+}
+for _, r := range results {
+	// r.Name, r.Type, r.Delay (ms), r.Alive, r.Error, r.ErrorCode ...
+}
+```
+
+- `Measure(ctx, url, opts)` fetches the subscription over HTTP, then probes.
+- `MeasureBytes(ctx, buf, opts)` skips the fetch — pass subscription/config
+  bytes (base64 URI list, YAML, or JSON) you already have.
+- `Options.UnifiedDelay` is a `*bool`: `nil` keeps the default (`true`, warm
+  latency). Pass a `*bool` of `false` to get the cold-connection measurement.
+- Cancellation and an overall deadline are yours via `ctx`.
+
+> **License note:** importing `nodelatency` transitively pulls in mihomo's
+> protocol code, so it inherits **GPL-3.0**. Any project importing it must be
+> GPL-3.0 compatible.
+
 ## HTTP API
 
 When `-api :PORT` is passed, the binary stays alive and serves:
