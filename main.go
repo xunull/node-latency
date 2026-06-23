@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xunull/node-latency/clashapi"
 	"github.com/xunull/node-latency/internal/api"
 	"github.com/xunull/node-latency/internal/config"
 	"github.com/xunull/node-latency/internal/latency"
@@ -65,6 +66,9 @@ func main() {
 		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
 		desktopNotify             = flag.Bool("desktop-notify", false, "if set, watch mode sends native OS desktop notifications (macOS / Linux / Windows) on state change. opt-in: surprise desktop pings are rude. 5-minute per-node cooldown. requires -watch.")
 		subname                   = flag.String("subname", "", "named subscription from ~/.config/node-latency/config.yaml. \"all\" or comma-separated (a,b,c) enables batch mode probing multiple subs in one run. If -url is also set, -url wins and a warning is printed.")
+		clashCurrent              = flag.Bool("clash-current", false, "query the node Clash Verge is currently using (via its embedded mihomo API) and print it, then exit. Ignores -url/-subname/-file. Honors -output json.")
+		clashGroup                = flag.String("clash-group", "GLOBAL", "selector group to resolve on the idle fallback path of -clash-current (when there are no active proxied connections). Set to your main selector group, e.g. '🚀 节点选择'.")
+		clashSecret               = flag.String("clash-secret", "", "secret for Clash Verge's TCP external-controller, used only on the TCP fallback of -clash-current (the unix socket needs none). Overrides CLASH_SECRET.")
 	)
 	flag.Parse()
 
@@ -81,6 +85,14 @@ func main() {
 
 	runCtx, runCancel := context.WithTimeout(ctx, *maxWait)
 	defer runCancel()
+
+	// -clash-current is a standalone query: it talks to Clash Verge's embedded
+	// mihomo API, not a subscription, so it runs before source resolution and
+	// exits.
+	if *clashCurrent {
+		runClashCurrent(runCtx, *clashGroup, *clashSecret, *format)
+		return
+	}
 
 	batchMode := isBatchSubname(*subname)
 	if batchMode {
@@ -302,6 +314,38 @@ func runBatch(runCtx, ctx context.Context, sources []config.ResolveResult, testU
 	if ctx.Err() != nil {
 		fmt.Fprintln(os.Stderr, "✗ interrupted")
 		os.Exit(130)
+	}
+}
+
+// runClashCurrent queries Clash Verge's embedded mihomo API for the node it is
+// currently using and prints it. group is the selector group consulted only on
+// the idle fallback path (no active proxied connections).
+func runClashCurrent(ctx context.Context, group, secret, format string) {
+	client, err := clashapi.NewClient(clashapi.Options{Secret: secret})
+	if err != nil {
+		die("clash: %v", err)
+	}
+	res, err := client.CurrentNode(ctx, group)
+	if err != nil {
+		die("clash: %v", err)
+	}
+	switch format {
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if e := enc.Encode(res); e != nil {
+			die("emit: %v", e)
+		}
+	default:
+		fmt.Println(res.Node)
+		// Rule-mode + idle: GLOBAL often resolves to DIRECT, which is not the
+		// node the user means. Point them at -clash-group instead of silently
+		// returning a misleading value.
+		if res.Source == "proxies" && (res.Node == "DIRECT" || res.Node == "REJECT") {
+			fmt.Fprintf(os.Stderr,
+				"提示: 无活跃代理连接,组 %q 解析为 %s。请用 -clash-group <组名> 指定你的主选择器组。\n",
+				group, res.Node)
+		}
 	}
 }
 
