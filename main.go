@@ -32,36 +32,39 @@ import (
 	"github.com/xunull/node-latency/internal/latency"
 	"github.com/xunull/node-latency/internal/output"
 	"github.com/xunull/node-latency/internal/source"
+	"github.com/xunull/node-latency/nodelatency"
 
 	"golang.org/x/sync/errgroup"
 
 	C "github.com/metacubex/mihomo/constant"
 )
 
-const defaultTestURL = "https://www.gstatic.com/generate_204"
+// defaultTestURL is defined once in the public library package so the CLI flag
+// default and the library default never drift.
+const defaultTestURL = nodelatency.DefaultTestURL
 
 func main() {
 	var (
-		subscription = flag.String("url", "", "subscription URL (base64 URI list or mihomo config)")
-		filePath     = flag.String("file", "", "local config file (YAML or JSON)")
-		testURL      = flag.String("test-url", defaultTestURL, "URL to HEAD through each proxy (comma-separated for multiple)")
-		concurrency  = flag.Int("concurrency", 50, "max parallel probes per subscription")
-		batchConcurrency = flag.Int("batch-concurrency", 0, "global cap on in-flight probes across all subscriptions in batch mode (-subname all or comma-separated). 0 = use -concurrency. ignored in single-sub mode.")
-		timeout      = flag.Duration("timeout", 5*time.Second, "per-proxy dial+HEAD timeout")
-		filter       = flag.String("filter", "", "name regex: only test matching proxies")
-		exclude      = flag.String("exclude-filter", "", "name regex: skip matching proxies")
-		types        = flag.String("type", "", "comma-separated proxy type allowlist (e.g. ss,vmess,trojan)")
-		apiAddr       = flag.String("api", "", "if set, also start HTTP API on this address (e.g. :8888)")
-		maxWait       = flag.Duration("max-wait", 3*time.Minute, "overall wall clock cap for the test run")
-		format        = flag.String("output", "table", "output format: table or json")
-		unifiedDelay  = flag.Bool("unified-delay", true, "send a second HEAD and report warm latency, matching mihomo's unified-delay: true and what ClashX/Clash Verge display by default. Pass --unified-delay=false to get the cold-connection measurement instead (includes TCP+TLS+protocol handshake + first request).")
-		debugTiming   = flag.Bool("debug-timing", false, "include dial/first/second ms in the output (table adds 3 columns, JSON adds 3 fields)")
-		noColor       = flag.Bool("no-color", false, "suppress ANSI color codes in the table (useful when piping to files or non-TTY)")
-		watch         = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json, -api, and batch mode (-subname all).")
-		watchHeartbeat = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
+		subscription              = flag.String("url", "", "subscription URL (base64 URI list or mihomo config)")
+		filePath                  = flag.String("file", "", "local config file (YAML or JSON)")
+		testURL                   = flag.String("test-url", defaultTestURL, "URL to HEAD through each proxy (comma-separated for multiple)")
+		concurrency               = flag.Int("concurrency", 50, "max parallel probes per subscription")
+		batchConcurrency          = flag.Int("batch-concurrency", 0, "global cap on in-flight probes across all subscriptions in batch mode (-subname all or comma-separated). 0 = use -concurrency. ignored in single-sub mode.")
+		timeout                   = flag.Duration("timeout", 5*time.Second, "per-proxy dial+HEAD timeout")
+		filter                    = flag.String("filter", "", "name regex: only test matching proxies")
+		exclude                   = flag.String("exclude-filter", "", "name regex: skip matching proxies")
+		types                     = flag.String("type", "", "comma-separated proxy type allowlist (e.g. ss,vmess,trojan)")
+		apiAddr                   = flag.String("api", "", "if set, also start HTTP API on this address (e.g. :8888)")
+		maxWait                   = flag.Duration("max-wait", 3*time.Minute, "overall wall clock cap for the test run")
+		format                    = flag.String("output", "table", "output format: table or json")
+		unifiedDelay              = flag.Bool("unified-delay", true, "send a second HEAD and report warm latency, matching mihomo's unified-delay: true and what ClashX/Clash Verge display by default. Pass --unified-delay=false to get the cold-connection measurement instead (includes TCP+TLS+protocol handshake + first request).")
+		debugTiming               = flag.Bool("debug-timing", false, "include dial/first/second ms in the output (table adds 3 columns, JSON adds 3 fields)")
+		noColor                   = flag.Bool("no-color", false, "suppress ANSI color codes in the table (useful when piping to files or non-TTY)")
+		watch                     = flag.Duration("watch", 0, "if > 0, re-run probe every interval (e.g. -watch 5m). prints only state changes. incompatible with -output json, -api, and batch mode (-subname all).")
+		watchHeartbeat            = flag.Int("watch-heartbeat", 0, "print heartbeat line every N ticks of quiet (0 = never, default). 0 is the steady-state; users opt in to a periodic alive/total summary.")
 		watchDegradationThreshold = flag.Int("watch-degradation-threshold", 30, "report latency change if delta > N%% of previous (default 30, D1).")
-		desktopNotify = flag.Bool("desktop-notify", false, "if set, watch mode sends native OS desktop notifications (macOS / Linux / Windows) on state change. opt-in: surprise desktop pings are rude. 5-minute per-node cooldown. requires -watch.")
-		subname = flag.String("subname", "", "named subscription from ~/.config/node-latency/config.yaml. \"all\" or comma-separated (a,b,c) enables batch mode probing multiple subs in one run. If -url is also set, -url wins and a warning is printed.")
+		desktopNotify             = flag.Bool("desktop-notify", false, "if set, watch mode sends native OS desktop notifications (macOS / Linux / Windows) on state change. opt-in: surprise desktop pings are rude. 5-minute per-node cooldown. requires -watch.")
+		subname                   = flag.String("subname", "", "named subscription from ~/.config/node-latency/config.yaml. \"all\" or comma-separated (a,b,c) enables batch mode probing multiple subs in one run. If -url is also set, -url wins and a warning is printed.")
 	)
 	flag.Parse()
 
@@ -320,7 +323,7 @@ func emit(format, sourceLabel string, results []latency.RunResult, debugTiming, 
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(struct {
-			Source  string             `json:"source"`
+			Source  string              `json:"source"`
 			Results []latency.RunResult `json:"results"`
 		}{Source: sourceLabel, Results: results})
 	case "table":
